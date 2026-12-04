@@ -1,0 +1,880 @@
+// import {
+//   JsonRpcProvider,
+//   Wallet,
+//   Contract,
+//   parseUnits,
+//   isAddress,
+// } from "ethers";
+// import dotenv from "dotenv";
+// import Withdrawal from "../models/withdrwal.model.js";
+// import Settings from "../models/settings.model.js";
+// import UserModel from "../models/user.model.js";
+// import MinMaxTransaction from "../models/minMaxTransaction.model.js";
+
+// dotenv.config();
+
+// const provider = new JsonRpcProvider("https://bsc-dataseed.binance.org/");
+
+// // const wallet = new Wallet(process.env.PRIVATE_KEY, provider);
+
+// const usdtAddress = "0x55d398326f99059fF775485246999027B3197955";
+// const usdtABI = [
+//   "function transfer(address to, uint256 amount) public returns (bool)",
+//   "function balanceOf(address) view returns (uint256)",
+// ];
+
+// export const processWithdrawal = async (req, res) => {
+//   const userId = req.user._id;
+
+//   try {
+//     const user = await UserModel.findById(userId);
+//     if (!user) {
+//       return res
+//         .status(404)
+//         .json({ message: "User not found", success: false });
+//     }
+//     if (user.withdrawalBlock) {
+//       return res.status(403).json({
+//         message: "Server is currently busy. Please try again after some time.",
+//         success: false,
+//       });
+//     }
+
+//     const { userWalletAddress, amount, otp } = req.body;
+
+//     if (!userWalletAddress || !amount || !otp) {
+//       return res.status(400).json({ error: "All feilds are required" });
+//     }
+
+//     if (user.otp !== otp) {
+//       return res.status(400).json({
+//         message: "OTP is invalid. Please enter the correct OTP.",
+//         success: false,
+//       });
+//     }
+
+//     if (Date.now() > user.otpExpiresAt) {
+//       return res.status(400).json({
+//         message: "OTP has expired. Please request a new one.",
+//         success: false,
+//       });
+//     }
+
+//     if (!isAddress(userWalletAddress)) {
+//       return res.status(400).json({ error: "Invalid wallet address" });
+//     }
+
+//     const numericAmount = Number(amount);
+//     if (isNaN(numericAmount) || numericAmount <= 0) {
+//       return res.status(400).json({ error: "Invalid amount" });
+//     }
+//     const minMaxTransaction = await MinMaxTransaction.findOne();
+//     const minWithdraw = minMaxTransaction?.minTransaction || 10;
+//     const maxWithdraw = minMaxTransaction?.maxTransaction || 100;
+
+//     if (numericAmount < minWithdraw || numericAmount > maxWithdraw) {
+//       return res.status(400).json({
+//         message: `Withdrawal amount must be between $${minWithdraw} and $${maxWithdraw}`,
+//         success: false,
+//       });
+//     }
+
+//     if (user.currentEarnings < numericAmount) {
+//       return res.status(400).json({
+//         message: "You have insufficient balance",
+//         success: false,
+//       });
+//     }
+
+//     const settings = await Settings.findOne();
+//     const withdrawalLimit = settings?.withdrawalLimit || 1;
+//     const startOfDay = new Date();
+//     startOfDay.setHours(0, 0, 0, 0);
+//     const endOfDay = new Date();
+//     endOfDay.setHours(23, 59, 59, 999);
+//     const todayWithdrawals = await Withdrawal.find({
+//       userWalletAddress,
+//       createdAt: { $gte: startOfDay, $lte: endOfDay },
+//     });
+
+//     if (todayWithdrawals.length >= withdrawalLimit) {
+//       return res.status(400).json({
+//         message: "Daily withdrawal limit reached",
+//         success: false,
+//       });
+//     }
+
+//     const todayTotalWithdrawn = todayWithdrawals.reduce(
+//       (total, tx) => total + tx.amount,
+//       0
+//     );
+
+//     const totalIncludingCurrent = todayTotalWithdrawn + numericAmount;
+
+//     // if (totalIncludingCurrent > 50) {
+//     //   return res.status(400).json({
+//     //     message: "Minimum $50 total withdrawal per day required to withdraw.",
+//     //     success: false,
+//     //   });
+//     // }
+//     const dailyLimit = user.dailyWithdrawalLimit ?? 50;
+
+//     if (totalIncludingCurrent > dailyLimit) {
+//       return res.status(400).json({
+//         message: `Your daily withdrawal limit is $${dailyLimit}. You’ve exceeded the limit.`,
+//         success: false,
+//       });
+//     }
+
+//     const feePercentage = 10;
+//     const feeAmount = (numericAmount * feePercentage) / 100;
+//     const netAmount = numericAmount - feeAmount;
+//     user.currentEarnings -= numericAmount;
+//     user.totalPayouts += numericAmount;
+//     await user.save();
+//     await Withdrawal.create({
+//       userId,
+//       userWalletAddress,
+//       amount: numericAmount,
+//       feeAmount,
+//       netAmountSent: netAmount,
+//       // transactionHash: receipt.hash,
+//       status: "pending",
+//     });
+
+//     return res.status(200).json({
+//       message: "Withdrawal request received. It will be processed shortly.",
+//       success: true,
+//     });
+//   } catch (error) {
+//     console.error("Withdrawal error:", error.message);
+//     return res.status(500).json({
+//       error: error.message || "Failed to process withdrawal",
+//       success: false,
+//     });
+//   }
+// };
+
+// export const approveWithdrawal = async (req, res) => {
+//   const { withdrawalId } = req.body;
+
+//   if (!withdrawalId) {
+//     return res
+//       .status(400)
+//       .json({ message: "Withdrawal ID is required", success: false });
+//   }
+
+//   try {
+//     const withdrawal = await Withdrawal.findById(withdrawalId);
+
+//     if (!withdrawal) {
+//       return res
+//         .status(404)
+//         .json({ message: "Withdrawal not found", success: false });
+//     }
+
+//     if (withdrawal.status !== "pending") {
+//       return res
+//         .status(400)
+//         .json({
+//           message: `Withdrawal is already ${withdrawal.status}`,
+//           success: false,
+//         });
+//     }
+
+//     withdrawal.status = "approved";
+//     withdrawal.transactionHash = "";
+//     await withdrawal.save();
+
+//     return res.status(200).json({
+//       message: "Withdrawal approved successfully",
+//       success: true,
+//     });
+//   } catch (error) {
+//     console.error("Approval error:", error.message);
+//     return res.status(500).json({
+//       message: "Server error during approval",
+//       success: false,
+//     });
+//   }
+// };
+
+// export const rejectWithdrawal = async (req, res) => {
+//   const { withdrawalId } = req.body;
+
+//   if (!withdrawalId) {
+//     return res
+//       .status(400)
+//       .json({ message: "Withdrawal ID is required", success: false });
+//   }
+
+//   try {
+//     const withdrawal = await Withdrawal.findById(withdrawalId);
+
+//     if (!withdrawal) {
+//       return res
+//         .status(404)
+//         .json({ message: "Withdrawal not found", success: false });
+//     }
+
+//     if (withdrawal.status !== "pending") {
+//       return res
+//         .status(400)
+//         .json({
+//           message: `Withdrawal is already ${withdrawal.status}`,
+//           success: false,
+//         });
+//     }
+
+//     withdrawal.status = "rejected";
+
+//     const user = await UserModel.findById(withdrawal.userId);
+//     if (user) {
+//       user.currentEarnings += withdrawal.amount;
+//       user.totalPayouts -= withdrawal.amount;
+//       await user.save();
+//     }
+
+//     await withdrawal.save();
+
+//     return res.status(200).json({
+//       message: "Withdrawal rejected successfully",
+//       success: true,
+//     });
+//   } catch (error) {
+//     console.error("Rejection error:", error.message);
+//     return res.status(500).json({
+//       message: "Server error during rejection",
+//       success: false,
+//     });
+//   }
+// };
+
+// const usdtContract = new Contract(usdtAddress, usdtABI, wallet);
+
+// export const processWithdrawal = async (req, res) => {
+//   const userId = req.user._id;
+
+//   try {
+//     const user = await UserModel.findById(userId);
+//     if (!user) {
+//       return res.status(404).json({ message: "User not found", success: false });
+//     }
+//     if (user.withdrawalBlock) {
+//       return res.status(403).json({
+//         message: "Server is currently busy. Please try again after some time.",
+//         success: false,
+//       });
+//     }
+
+//     const { userWalletAddress, amount, otp } = req.body;
+
+//     if (!userWalletAddress || !amount || !otp) {
+//       return res.status(400).json({ error: "All feilds are required" });
+//     }
+
+//     if (user.otp !== otp) {
+//       return res.status(400).json({
+//         message: "OTP is invalid. Please enter the correct OTP.",
+//         success: false,
+//       });
+//     }
+
+//     if (Date.now() > user.otpExpiresAt) {
+//       return res.status(400).json({
+//         message: "OTP has expired. Please request a new one.",
+//         success: false,
+//       });
+//     }
+
+//     if (!isAddress(userWalletAddress)) {
+//       return res.status(400).json({ error: "Invalid wallet address" });
+//     }
+
+//     const numericAmount = Number(amount);
+//     if (isNaN(numericAmount) || numericAmount <= 0) {
+//       return res.status(400).json({ error: "Invalid amount" });
+//     }
+//     const minMaxTransaction = await MinMaxTransaction.findOne();
+//     const minWithdraw = minMaxTransaction?.minTransaction || 10;
+//     const maxWithdraw = minMaxTransaction?.maxTransaction || 100;
+
+//     if (numericAmount < minWithdraw || numericAmount > maxWithdraw) {
+//       return res.status(400).json({
+//         message: `Withdrawal amount must be between $${minWithdraw} and $${maxWithdraw}`,
+//         success: false,
+//       });
+//     }
+
+//     if (user.currentEarnings < numericAmount) {
+//       return res.status(400).json({
+//         message: "You have insufficient balance",
+//         success: false,
+//       });
+//     }
+
+//     const settings = await Settings.findOne();
+//     const withdrawalLimit = settings?.withdrawalLimit || 1;
+//     const startOfDay = new Date();
+//     startOfDay.setHours(0, 0, 0, 0);
+//     const endOfDay = new Date();
+//     endOfDay.setHours(23, 59, 59, 999);
+//     const todayWithdrawals = await Withdrawal.find({
+//       userWalletAddress,
+//       createdAt: { $gte: startOfDay, $lte: endOfDay },
+//     });
+
+//     if (todayWithdrawals.length >= withdrawalLimit) {
+//       return res.status(400).json({
+//         message: "Daily withdrawal limit reached",
+//         success: false,
+//       });
+//     }
+
+//     const todayTotalWithdrawn = todayWithdrawals.reduce(
+//       (total, tx) => total + tx.amount,
+//       0
+//     );
+
+//     const totalIncludingCurrent = todayTotalWithdrawn + numericAmount;
+
+//     // if (totalIncludingCurrent > 50) {
+//     //   return res.status(400).json({
+//     //     message: "Minimum $50 total withdrawal per day required to withdraw.",
+//     //     success: false,
+//     //   });
+//     // }
+//     const dailyLimit = user.dailyWithdrawalLimit ?? 50;
+
+//     if (totalIncludingCurrent > dailyLimit) {
+//       return res.status(400).json({
+//         message: `Your daily withdrawal limit is $${dailyLimit}. You’ve exceeded the limit.`,
+//         success: false,
+//       });
+//     }
+
+//     const feePercentage = 10;
+//     const feeAmount = (numericAmount * feePercentage) / 100;
+//     const netAmount = numericAmount - feeAmount;
+
+//     const amountWei = parseUnits(netAmount.toString(), 18);
+
+//     const serverBalance = await usdtContract.balanceOf(wallet.address);
+//     if (serverBalance < amountWei) {
+//       return res.status(400).json({
+//         success: false,
+//         message: "Transaction could not be processed at the moment. Please try again later",
+//       });
+//     }
+
+//     const tx = await usdtContract.transfer(userWalletAddress, amountWei, {
+//       gasLimit: 210000,
+//     });
+//     const receipt = await tx.wait();
+//     const txStatus = receipt.status ? "success" : "failed";
+
+//     await Withdrawal.create({
+//       userId,
+//       userWalletAddress,
+//       amount: numericAmount,
+//       feeAmount,
+//       netAmountSent: netAmount,
+//       transactionHash: receipt.hash,
+//       status: txStatus,
+//     });
+
+//     if (txStatus === "success") {
+//       user.currentEarnings -= numericAmount;
+//       user.totalPayouts += numericAmount;
+//       await user.save();
+//     }
+
+//     return res.status(200).json({
+//       message: `Withdrawal ${txStatus}`,
+//       transactionHash: receipt.hash,
+//       success: txStatus === "success",
+//     });
+
+//   } catch (error) {
+//     console.error("Withdrawal error:", error.message);
+//     return res.status(500).json({
+//       error: error.message || "Failed to process withdrawal",
+//       success: false,
+//     });
+//   }
+// };
+import {
+  JsonRpcProvider,
+  Wallet,
+  Contract,
+  parseUnits,
+  isAddress,
+} from "ethers";
+import dotenv from "dotenv";
+import Withdrawal from "../models/withdrwal.model.js";
+import Settings from "../models/settings.model.js";
+import UserModel from "../models/user.model.js";
+import MinMaxTransaction from "../models/minMaxTransaction.model.js";
+import { MIN_WITHDRAWAL, WITHDRAWAL_FEE_PERCENT, isCapped } from "../utils/planConfig.js";
+import bcrypt from "bcrypt";
+import {
+  isWithdrawalDay,
+  WITHDRAWAL_DAYS_MESSAGE,
+} from "../utils/withdrawalDays.js";
+
+dotenv.config();
+
+// ✅ Blockchain provider (BSC Mainnet)
+const provider = new JsonRpcProvider("https://bsc-dataseed.binance.org/");
+
+// Optional auto wallet (if AUTO_WITHDRAWAL=true)
+const wallet =
+  process.env.AUTO_WITHDRAWAL === "true"
+    ? new Wallet(process.env.PRIVATE_KEY, provider)
+    : null;
+
+// ✅ USDT Contract Info
+const usdtAddress = "0x55d398326f99059fF775485246999027B3197955";
+const usdtABI = [
+  "function transfer(address to, uint256 amount) public returns (bool)",
+  "function balanceOf(address) view returns (uint256)",
+];
+
+// export const processWithdrawal = async (req, res) => {
+//   const userId = req.user._id;
+
+//   try {
+//     const { userWalletAddress, amount, otp, walletType = "profit" } = req.body;
+
+//     // ------------------ Input validation ------------------
+//     if (!userWalletAddress || !amount || !otp) {
+//       return res
+//         .status(400)
+//         .json({ message: "All fields are required", success: false });
+//     }
+
+//     const user = await UserModel.findById(userId);
+//     if (!user)
+//       return res
+//         .status(404)
+//         .json({ message: "User not found", success: false });
+
+//     if (user.withdrawalBlock)
+//       return res.status(403).json({
+//         message:
+//           "Withdrawals are temporarily disabled. Please try again later.",
+//         success: false,
+//       });
+
+//     // ------------------ OTP Verification ------------------
+//     if (user.otp !== otp)
+//       return res.status(400).json({ message: "Invalid OTP", success: false });
+
+//     if (Date.now() > user.otpExpiresAt)
+//       return res.status(400).json({ message: "OTP expired", success: false });
+
+//     if (!isAddress(userWalletAddress))
+//       return res
+//         .status(400)
+//         .json({ message: "Invalid wallet address", success: false });
+
+//     const numericAmount = Number(amount);
+//     if (isNaN(numericAmount) || numericAmount <= 0)
+//       return res
+//         .status(400)
+//         .json({ message: "Invalid withdrawal amount", success: false });
+
+//     // ------------------ Limits & Balances ------------------
+//     const minMaxTransaction = await MinMaxTransaction.findOne();
+//     const minWithdraw = minMaxTransaction?.minTransaction || 10;
+//     const maxWithdraw = minMaxTransaction?.maxTransaction || 10000;
+
+//     if (numericAmount < minWithdraw || numericAmount > maxWithdraw) {
+//       return res.status(400).json({
+//         message: `Withdrawal amount must be between $${minWithdraw} and $${maxWithdraw}`,
+//         success: false,
+//       });
+//     }
+
+//     if (user.wallets?.[walletType] < numericAmount)
+//       return res
+//         .status(400)
+//         .json({ message: "Insufficient balance", success: false });
+
+//     // ------------------ Daily Limit Check ------------------
+//     const settings = await Settings.findOne();
+//     const dailyLimit =
+//       user.dailyWithdrawalLimit || settings?.dailyLimit || 1000;
+
+//     const startOfDay = new Date();
+//     startOfDay.setHours(0, 0, 0, 0);
+//     const endOfDay = new Date();
+//     endOfDay.setHours(23, 59, 59, 999);
+
+//     const todayWithdrawals = await Withdrawal.find({
+//       userId,
+//       createdAt: { $gte: startOfDay, $lte: endOfDay },
+//     });
+
+//     const totalToday = todayWithdrawals.reduce((sum, tx) => sum + tx.amount, 0);
+//     if (totalToday + numericAmount > dailyLimit) {
+//       return res.status(400).json({
+//         message: `Daily withdrawal limit of $${dailyLimit} exceeded`,
+//         success: false,
+//       });
+//     }
+
+//     // ------------------ Fee / Charge Calculation ------------------
+//     const settingsFee = settings?.withdrawalCharge || 5;
+//     const feeAmount = (numericAmount * settingsFee) / 100;
+//     const netAmount = numericAmount - feeAmount;
+
+//     // ------------------ Deduct User Wallet ------------------
+//     user.wallets[walletType] -= numericAmount;
+//     user.totalPayouts += numericAmount;
+//     user.withdrawalCount += 1;
+//     user.lastWithdrawalDate = new Date();
+//     await user.save();
+
+//     // ------------------ Create Withdrawal Record ------------------
+//     const withdrawal = await Withdrawal.create({
+//       userId,
+//       userWalletAddress,
+//       walletType,
+//       networkType: "BEP20",
+//       amount: numericAmount,
+//       feePercent: settingsFee,
+//       feeAmount,
+//       netAmountSent: netAmount,
+//       status: process.env.AUTO_WITHDRAWAL === "true" ? "processing" : "pending",
+//     });
+
+//     // ------------------ AUTO WITHDRAWAL (optional) ------------------
+//     if (process.env.AUTO_WITHDRAWAL === "true" && wallet) {
+//       try {
+//         const usdt = new Contract(usdtAddress, usdtABI, wallet);
+//         const amountInWei = parseUnits(netAmount.toString(), 18);
+//         const tx = await usdt.transfer(userWalletAddress, amountInWei);
+//         const receipt = await tx.wait();
+
+//         withdrawal.status = "approved";
+//         withdrawal.transactionHash = receipt.transactionHash;
+//         withdrawal.processedAt = new Date();
+//         await withdrawal.save();
+
+//         return res.status(200).json({
+//           message: "Withdrawal processed automatically",
+//           txHash: receipt.transactionHash,
+//           success: true,
+//         });
+//       } catch (error) {
+//         withdrawal.status = "failed";
+//         withdrawal.error = error.message;
+//         await withdrawal.save();
+
+//         user.wallets[walletType] += numericAmount; // rollback
+//         await user.save();
+
+//         return res.status(500).json({
+//           message: "Auto-withdrawal failed, funds reverted.",
+//           error: error.message,
+//           success: false,
+//         });
+//       }
+//     }
+
+//     // ------------------ MANUAL MODE (default) ------------------
+//     return res.status(200).json({
+//       message: "Withdrawal request received. Awaiting admin approval.",
+//       success: true,
+//       withdrawal,
+//     });
+//   } catch (error) {
+//     console.error("Withdrawal error:", error);
+//     return res.status(500).json({
+//       message: "Internal server error",
+//       error: error.message,
+//       success: false,
+//     });
+//   }
+// };
+
+export const processWithdrawal = async (req, res) => {
+  const userId = req.user._id;
+
+  try {
+    const { userWalletAddress, amount, loginPassword, otp } = req.body;
+    console.log(req.body);
+
+    // ✅ Required fields
+    if (!userWalletAddress || !amount || !loginPassword || !otp) {
+      return res.status(400).json({
+        success: false,
+        message: "All fields are required (wallet, amount, password, OTP)",
+      });
+    }
+
+    // ✅ Withdrawals only on Saturday / Sunday
+    if (!isWithdrawalDay()) {
+      return res
+        .status(400)
+        .json({ success: false, message: WITHDRAWAL_DAYS_MESSAGE });
+    }
+
+    // ✅ Find User
+    const user = await UserModel.findById(userId);
+    if (!user) {
+      return res
+        .status(404)
+        .json({ success: false, message: "User not found" });
+    }
+
+    // ✅ Check OTP
+    if (!user.otp || !user.otpExpiresAt) {
+      return res.status(400).json({
+        success: false,
+        message: "OTP not requested or expired. Please request again.",
+      });
+    }
+
+    // ✅ Check if OTP expired
+    if (user.otpExpiresAt < Date.now()) {
+      return res.status(400).json({
+        success: false,
+        message: "OTP expired. Please request new OTP.",
+      });
+    }
+
+    // ✅ Match OTP (string compare)
+    if (String(user.otp) !== String(otp)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid OTP",
+      });
+    }
+
+    // ✅ Clear OTP after successful verification
+    user.otp = null;
+    user.otpExpiresAt = null;
+
+    // ✅ Blocked?
+    if (user.withdrawalBlock) {
+      return res.status(403).json({
+        success: false,
+        message:
+          "Withdrawals are temporarily blocked for your account. Contact support.",
+      });
+    }
+
+    // ✅ 3× cap reached: withdrawal opens again only after a Retopup
+    if (isCapped(user)) {
+      return res.status(403).json({
+        success: false,
+        message:
+          "Your 3x income cap is reached. Please Retopup your package to withdraw again.",
+      });
+    }
+
+    // ✅ Validate Password
+    const isMatch = await bcrypt.compare(loginPassword, user.password);
+    if (!isMatch) {
+      return res
+        .status(401)
+        .json({ success: false, message: "Invalid login password" });
+    }
+
+    // ✅ Wallet validation
+    if (!isAddress(userWalletAddress)) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Invalid wallet address" });
+    }
+
+    // ✅ Validate Amount
+    const numericAmount = Number(amount);
+    if (isNaN(numericAmount) || numericAmount < MIN_WITHDRAWAL) {
+      return res.status(400).json({
+        success: false,
+        message: `Minimum withdrawal is $${MIN_WITHDRAWAL}`,
+      });
+    }
+
+    // ✅ Balance Check
+    if (!user.mainWallet || user.mainWallet < numericAmount) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Insufficient balance" });
+    }
+
+    // ✅ 1 withdrawal per day (IST day)
+    const IST_OFFSET = 5.5 * 60 * 60 * 1000;
+    const nowIST = new Date(Date.now() + IST_OFFSET);
+    nowIST.setUTCHours(0, 0, 0, 0);
+    const startOfTodayIST = new Date(nowIST.getTime() - IST_OFFSET);
+
+    if (user.lastWithdrawalDate && user.lastWithdrawalDate >= startOfTodayIST) {
+      return res.status(400).json({
+        success: false,
+        message: "Only 1 withdrawal is allowed per day. Please try again tomorrow.",
+      });
+    }
+
+    // ✅ Deduct Amount — atomic, so parallel requests can't both pass the
+    // daily limit or overdraw the balance
+    const updated = await UserModel.findOneAndUpdate(
+      {
+        _id: userId,
+        mainWallet: { $gte: numericAmount },
+        $or: [
+          { lastWithdrawalDate: null },
+          { lastWithdrawalDate: { $lt: startOfTodayIST } },
+        ],
+      },
+      {
+        $inc: {
+          mainWallet: -numericAmount,
+          totalPayouts: numericAmount,
+          withdrawalCount: 1,
+        },
+        $set: { lastWithdrawalDate: new Date(), otp: null, otpExpiresAt: null },
+      },
+      { new: true },
+    );
+
+    if (!updated) {
+      return res.status(400).json({
+        success: false,
+        message:
+          "Only 1 withdrawal is allowed per day, or balance is insufficient.",
+      });
+    }
+
+    // ✅ Fee calculation
+    const feePercent = WITHDRAWAL_FEE_PERCENT;
+    const feeAmount = (numericAmount * feePercent) / 100;
+    const netAmountSent = numericAmount - feeAmount;
+
+    // ✅ Create withdrawal request
+    const withdrawal = await Withdrawal.create({
+      userId,
+      amount: numericAmount,
+      userWalletAddress,
+      networkType: "BEP20",
+      status: "processing",
+      feePercent,
+      feeAmount,
+      netAmountSent,
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: "Withdrawal request submitted successfully.",
+      withdrawal,
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: "Internal server error",
+      error: error.message,
+    });
+  }
+};
+
+export const approveWithdrawal = async (req, res) => {
+  const { withdrawalId, txHash } = req.body;
+
+  if (!withdrawalId)
+    return res
+      .status(400)
+      .json({ message: "Withdrawal ID required", success: false });
+
+  try {
+    const withdrawal = await Withdrawal.findById(withdrawalId);
+    if (!withdrawal)
+      return res
+        .status(404)
+        .json({ message: "Withdrawal not found", success: false });
+
+    if (withdrawal.status !== "pending" && withdrawal.status !== "processing")
+      return res.status(400).json({
+        message: `Withdrawal is already ${withdrawal.status}`,
+        success: false,
+      });
+
+    withdrawal.status = "approved";
+    withdrawal.transactionHash = txHash || null;
+    withdrawal.processedAt = new Date();
+    withdrawal.processedBy = req.user?.email || "Admin";
+    await withdrawal.save();
+
+    return res.status(200).json({
+      message: "Withdrawal approved successfully",
+      withdrawal,
+      success: true,
+    });
+  } catch (error) {
+    console.error("Approval error:", error);
+    return res.status(500).json({
+      message: "Server error during approval",
+      success: false,
+    });
+  }
+};
+
+export const rejectWithdrawal = async (req, res) => {
+  const { withdrawalId } = req.body;
+  if (!withdrawalId)
+    return res
+      .status(400)
+      .json({ message: "Withdrawal ID required", success: false });
+
+  try {
+    const withdrawal = await Withdrawal.findById(withdrawalId);
+    if (!withdrawal)
+      return res
+        .status(404)
+        .json({ message: "Withdrawal not found", success: false });
+
+    if (withdrawal.status !== "pending" && withdrawal.status !== "processing")
+      return res.status(400).json({
+        message: `Withdrawal is already ${withdrawal.status}`,
+        success: false,
+      });
+
+    withdrawal.status = "rejected";
+    withdrawal.error = "Rejected by admin";
+    await withdrawal.save();
+
+    // Rollback user balance (withdrawals are deducted from mainWallet)
+    await UserModel.updateOne(
+      { _id: withdrawal.userId },
+      {
+        $inc: {
+          mainWallet: withdrawal.amount,
+          totalPayouts: -withdrawal.amount,
+          withdrawalCount: -1,
+        },
+      },
+    );
+
+    // A rejected request shouldn't use up the user's 1 withdrawal for the day
+    await UserModel.updateOne(
+      {
+        _id: withdrawal.userId,
+        lastWithdrawalDate: { $lte: withdrawal.createdAt },
+      },
+      { $set: { lastWithdrawalDate: null } },
+    );
+
+    return res.status(200).json({
+      message: "Withdrawal rejected and amount reverted",
+      success: true,
+    });
+  } catch (error) {
+    console.error("Rejection error:", error);
+    return res.status(500).json({
+      message: "Server error during rejection",
+      success: false,
+    });
+  }
+};
