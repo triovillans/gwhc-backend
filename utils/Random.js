@@ -1,5 +1,5 @@
 export const generateReferralCode = () => {
-  const namePart = "BTX";
+  const namePart = "GWHC";
   const randomDigits = Math.floor(1000 + Math.random() * 9000);
   return `${namePart}${randomDigits}`;
 };
@@ -13,5 +13,5 @@ export const randomUsername = () => {
     result += characters.charAt(Math.floor(Math.random() * characters.length));
   }
 
-  return `BTX${result}`;
+  return `GWHC${result}`;
 };

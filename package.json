@@ -7,7 +7,7 @@
   "scripts": {
     "dev": "nodemon server.js",
     "start": "node server.js",
-    "test": "node --test tests/income.test.js"
+    "test": "node --test --test-concurrency=1 \"tests/*.test.js\""
   },
   "keywords": [],
   "author": "",

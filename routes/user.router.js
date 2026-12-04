@@ -50,6 +50,7 @@ import {
   getUsdtDepositHistory,
 } from "../controllers/user.controller.js";
 import IsAuthenticated from "../middlewares/IsAuthenticated.js";
+import { getDashboard, getMyLedger, getMyTeam } from "../controllers/panel.controller.js";
 import { processWithdrawal } from "../controllers/withdrwal.controller.js";
 import { getBanners } from "../controllers/admin.controller.js";
 // import { sendOTP } from "../utils/otp.js";
@@ -62,6 +63,9 @@ router.route("/logout").post(IsAuthenticated, userLogout);
 router.route("/get-packages").get(getAllPlan);
 router.get("/plan-config", getPlanConfig);
 router.get("/plan-status", IsAuthenticated, getPlanStatus);
+router.get("/dashboard", IsAuthenticated, getDashboard);
+router.get("/ledger", IsAuthenticated, getMyLedger);
+router.get("/team", IsAuthenticated, getMyTeam);
 router.post("/deposit", IsAuthenticated, submitUsdtDeposit);
 router.get("/deposit-history", IsAuthenticated, getUsdtDepositHistory);
 router.route("/get-Profile").get(IsAuthenticated, getProfile);

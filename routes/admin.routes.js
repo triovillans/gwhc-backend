@@ -37,6 +37,17 @@ import {
 } from "../controllers/admin.controller.js";
 import { createPlan } from "../controllers/plan.controller.js";
 import { isAdminAuthenticated } from "../middlewares/adminMiddleware.js";
+import {
+  adminOverview,
+  adminMembers,
+  adminLedger,
+  adminWithdrawals,
+  adminRoiRuns,
+  adminLevelSummary,
+  adminMatching,
+  adminRewards,
+  adminDeliverReward,
+} from "../controllers/panel.controller.js";
 import bannerUpload from "../utils/multer.js";
 import {
   approveWithdrawal,
@@ -46,6 +57,16 @@ import {
 const router = express.Router();
 router.route("/register").post(adminRegister);
 router.route("/login").post(adminLogin);
+// Admin panel (lean, optimized reads)
+router.get("/panel/overview", isAdminAuthenticated, adminOverview);
+router.get("/panel/members", isAdminAuthenticated, adminMembers);
+router.get("/panel/ledger", isAdminAuthenticated, adminLedger);
+router.get("/panel/withdrawals", isAdminAuthenticated, adminWithdrawals);
+router.get("/panel/roi-runs", isAdminAuthenticated, adminRoiRuns);
+router.get("/panel/level-summary", isAdminAuthenticated, adminLevelSummary);
+router.get("/panel/matching", isAdminAuthenticated, adminMatching);
+router.get("/panel/rewards", isAdminAuthenticated, adminRewards);
+router.post("/panel/rewards/:id/deliver", isAdminAuthenticated, adminDeliverReward);
 router.route("/getProfile").get(isAdminAuthenticated, getProfile);
 router.route("/getAllUsers").get(isAdminAuthenticated, allUsers);
 router.route("/getAllRoi-history").get(isAdminAuthenticated, getDailyRoi);

@@ -58,13 +58,15 @@ const buildNetwork = (users, selfBiz) => {
     teamCount.set(id, count);
   }
 
+  const legBusiness = (id) => (selfBiz.get(id) ?? 0) + (teamBiz.get(id) ?? 0);
+
   const cache = new Map();
   const stats = (userId) => {
     const id = String(userId);
     if (cache.has(id)) return cache.get(id);
 
     const directs = children.get(id) ?? [];
-    const legs = directs.map((c) => (selfBiz.get(c) ?? 0) + (teamBiz.get(c) ?? 0));
+    const legs = directs.map(legBusiness);
     const total = legs.reduce((a, b) => a + b, 0);
     const power = legs.length ? Math.max(...legs) : 0;
 
@@ -79,7 +81,13 @@ const buildNetwork = (users, selfBiz) => {
     return result;
   };
 
-  return { byId, stats };
+  // Each direct of a user is one leg: [{ id, business }] (biggest first)
+  const legsOf = (userId) =>
+    (children.get(String(userId)) ?? [])
+      .map((id) => ({ id, business: legBusiness(id) }))
+      .sort((a, b) => b.business - a.business);
+
+  return { byId, stats, legsOf, selfBiz };
 };
 
 // Whole network — used by the daily ROI and rank crons.
@@ -91,8 +99,9 @@ export const loadNetwork = async () => {
   return buildNetwork(users, selfBiz);
 };
 
-// One user's stats from their own downline only — for API requests.
-export const loadUserStats = async (userId) => {
+// One user's downline in a single $graphLookup (depth 0 = directs), for API
+// requests: stats, legs and the flat team list.
+export const loadUserTeam = async (userId) => {
   const [root] = await UserModel.aggregate([
     { $match: { _id: new mongoose.Types.ObjectId(String(userId)) } },
     {
@@ -102,6 +111,7 @@ export const loadUserStats = async (userId) => {
         connectFromField: "_id",
         connectToField: "sponserId",
         as: "team",
+        depthField: "depth",
       },
     },
     {
@@ -111,12 +121,21 @@ export const loadUserStats = async (userId) => {
         "team._id": 1,
         "team.sponserId": 1,
         "team.isVerified": 1,
+        "team.name": 1,
+        "team.username": 1,
+        "team.totalInvestment": 1,
+        "team.createdAt": 1,
+        "team.depth": 1,
       },
     },
   ]);
-  if (!root) return { activeDirects: 0, team: 0, total: 0, power: 0, weak: 0 };
+  if (!root) return null;
 
-  const users = [{ ...root, sponserId: null }, ...root.team];
+  const users = [{ ...root, sponserId: null, team: undefined }, ...root.team];
   const selfBiz = await sumInvestments(root.team.map((u) => u._id));
-  return buildNetwork(users, selfBiz).stats(root._id);
+  const network = buildNetwork(users, selfBiz);
+  return { network, root, team: root.team, stats: network.stats(root._id) };
 };
+
+export const loadUserStats = async (userId) =>
+  (await loadUserTeam(userId))?.stats ?? { activeDirects: 0, team: 0, total: 0, power: 0, weak: 0 };

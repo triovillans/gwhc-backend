@@ -738,7 +738,9 @@ export const userRegister = asyncHandler(async (req, res) => {
         dialCode: createdUser.dialCode,
         referralCode: createdUser.referralCode,
         sponserId: createdUser.sponserId,
-        role: createdUser.role,
+        _id: createdUser._id,
+        name: createdUser.name,
+        role: "user", // member panel; the admin panel has its own login
       },
       token,
     });
@@ -749,15 +751,19 @@ export const userRegister = asyncHandler(async (req, res) => {
   }
 });
 export const userLogin = asyncHandler(async (req, res, next) => {
-  const { username, password } = req.body;
+  // Login with User ID or email
+  const { password } = req.body;
+  const id = String(req.body.username || req.body.email || "").trim();
 
   // 🔹 Step 1: Validate Input
-  if (!username || !password) {
-    throw new CustomError("Username and password are required", 400);
+  if (!id || !password) {
+    throw new CustomError("User ID / email and password are required", 400);
   }
 
   // 🔹 Step 2: Find user
-  const user = await UserModel.findOne({ username }).populate("referedUsers");
+  const user = await UserModel.findOne(
+    id.includes("@") ? { email: id.toLowerCase() } : { username: id.toUpperCase() },
+  );
 
   if (!user) {
     throw new CustomError("Invalid username or password", 401);
@@ -801,10 +807,12 @@ export const userLogin = asyncHandler(async (req, res, next) => {
       token,
       user: {
         id: user._id,
+        _id: user._id,
+        name: user.name,
         username: user.username,
         email: user.email,
         referralCode: user.referralCode,
-        role: user.role,
+        role: "user",
         isVerified: user.isVerified,
         status: user.status,
       },
