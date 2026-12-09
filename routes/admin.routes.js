@@ -47,12 +47,15 @@ import {
   adminMatching,
   adminRewards,
   adminDeliverReward,
+  adminSalary,
 } from "../controllers/panel.controller.js";
 import bannerUpload from "../utils/multer.js";
 import {
   approveWithdrawal,
   rejectWithdrawal,
+  uploadWithdrawalSlip,
 } from "../controllers/withdrwal.controller.js";
+import { slipUpload } from "../utils/slipUpload.js";
 
 const router = express.Router();
 router.route("/register").post(adminRegister);
@@ -67,6 +70,7 @@ router.get("/panel/level-summary", isAdminAuthenticated, adminLevelSummary);
 router.get("/panel/matching", isAdminAuthenticated, adminMatching);
 router.get("/panel/rewards", isAdminAuthenticated, adminRewards);
 router.post("/panel/rewards/:id/deliver", isAdminAuthenticated, adminDeliverReward);
+router.get("/panel/salary", isAdminAuthenticated, adminSalary);
 router.route("/getProfile").get(isAdminAuthenticated, getProfile);
 router.route("/getAllUsers").get(isAdminAuthenticated, allUsers);
 router.route("/getAllRoi-history").get(isAdminAuthenticated, getDailyRoi);
@@ -124,7 +128,9 @@ router.post(
   isAdminAuthenticated,
   toggleUserWithdrawalBlock
 );
-router.post("/withdrawal-approve", isAdminAuthenticated, approveWithdrawal);
+// Approve: JSON, or multipart with an optional payment slip (field "slip")
+router.post("/withdrawal-approve", isAdminAuthenticated, slipUpload, approveWithdrawal);
+router.post("/withdrawals/:id/slip", isAdminAuthenticated, slipUpload, uploadWithdrawalSlip);
 router.post("/withdrawal-reject", isAdminAuthenticated, rejectWithdrawal);
 router.post("/get-username", isAdminAuthenticated, getuserInfoByUsername);
 router.get(

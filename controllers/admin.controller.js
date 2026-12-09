@@ -357,6 +357,7 @@ export const getAllIncomes = async (req, res) => {
           $group: {
             _id: null,
             mainWallet: { $sum: "$mainWallet" },
+            incomeWallet: { $sum: "$incomeWallet" },
             packageWallet: { $sum: "$packageWallet" },
           },
         },
@@ -422,7 +423,8 @@ export const getAllIncomes = async (req, res) => {
         totalP2PTransfer: p2p.total,
         todayP2PTransfer: p2p.today,
 
-        totalMainWalletBalance: wallets.mainWallet || 0,
+        totalMainWalletBalance: wallets.mainWallet || 0, // ROI Wallet
+        totalIncomeWalletBalance: wallets.incomeWallet || 0,
         totalPackageWalletBalance: wallets.packageWallet || 0,
       },
     });
@@ -1104,7 +1106,9 @@ export const updateProfileById = asyncHandler(async (req, res) => {
     dialCode,
     packageWallet,
     mainWallet,
+    incomeWallet,
     walletAddress,
+    withdrawalAddress,
     password,
   } = req.body;
 
@@ -1185,6 +1189,23 @@ export const updateProfileById = asyncHandler(async (req, res) => {
       throw new CustomError("Invalid mainWallet amount", 400);
     }
     user.mainWallet = amount;
+  }
+
+  if (isProvided(incomeWallet)) {
+    const amount = Number(incomeWallet);
+    if (Number.isNaN(amount) || amount < 0) {
+      throw new CustomError("Invalid incomeWallet amount", 400);
+    }
+    user.incomeWallet = amount;
+  }
+
+  // BEP-20 USDT withdrawal address ("none" clears it)
+  if (isProvided(withdrawalAddress)) {
+    const raw = String(withdrawalAddress).trim();
+    if (raw.toLowerCase() === "none") user.withdrawalAddress = null;
+    else if (!isAddress(raw)) throw new CustomError("Invalid withdrawal address", 400);
+    else user.withdrawalAddress = getAddress(raw);
+    user.withdrawalAddressUpdatedAt = new Date();
   }
 
   // Wallet address: validate EVM format, store lowercase, check uniqueness

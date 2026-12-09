@@ -24,7 +24,7 @@ const levelIncomeSchema = new mongoose.Schema(
     },
     type: {
       type: String,
-      enum: ["investment", "service"],
+      enum: ["investment", "service", "roi"], // roi = ROI level income
       default: "investment",
       index: true,
     },

@@ -2,12 +2,17 @@ import RankReward from "../models/rankreward.model.js";
 import UserModel from "../models/user.model.js";
 import { TEAM_REWARDS, matchingVolume, round } from "./planConfig.js";
 import { loadNetwork } from "./network.js";
-import { allocateCapped, applyCredits } from "./capping.js";
+import { payCredits } from "./capping.js";
+import { withJobLock } from "./jobLock.js";
 
 // Team business rewards: each milestone once, on the 40:60 matching volume.
-// Cash rewards (5% of the milestone) are credited through the 3× cap;
+// Cash rewards (5% of the milestone) are credited through the 2× cap;
 // tours are saved as "pending" for the admin to deliver.
-export const checkAndDistributeTeamRewards = async () => {
+// One run at a time (job lock); cash rewards are paid with their record in
+// one transaction per chunk.
+export const checkAndDistributeTeamRewards = () => withJobLock("team-rewards", runTeamRewards);
+
+const runTeamRewards = async () => {
   const network = await loadNetwork();
 
   const history = await RankReward.find(
@@ -30,6 +35,28 @@ export const checkAndDistributeTeamRewards = async () => {
   }
   if (!pending.length) return { awarded: 0 };
 
+  const record = (p, paid) => {
+    const isCash = p.r.percent > 0;
+    return {
+      userId: p.user._id,
+      rankTitle: p.r.title,
+      rewardName: p.r.reward,
+      rewardAmount: isCash ? paid : 0,
+      rewardWorth: isCash ? round((p.r.business * p.r.percent) / 100) : 0,
+      status: isCash ? "delivered" : "pending",
+      strongLegBusiness: p.power,
+      otherLegsBusiness: p.weak,
+      totalBusiness: p.volume,
+      requiredTotalBusiness: p.r.business,
+      achievedAt: new Date(),
+    };
+  };
+
+  // Tours: record only (no money)
+  const tours = pending.filter((p) => p.r.percent <= 0);
+  if (tours.length) await RankReward.insertMany(tours.map((p) => record(p, 0)));
+
+  // Cash: record (also when the cap cuts it to 0) + wallet together
   const cash = pending
     .filter((p) => p.r.percent > 0)
     .map((p) => ({
@@ -38,37 +65,23 @@ export const checkAndDistributeTeamRewards = async () => {
       amount: round((p.r.business * p.r.percent) / 100),
       field: "rewardIncome",
     }));
-  const plan = await allocateCapped(cash);
-  const paidOf = new Map(plan.credits.map((c) => [c.p, c.paid]));
+  await payCredits(cash, {
+    size: 500,
+    writeHistory: (paidNow, session, all) =>
+      RankReward.insertMany(
+        all.map((c) => record(c.p, c.paid)),
+        { session },
+      ),
+  });
 
-  await RankReward.insertMany(
-    pending.map((p) => {
-      const isCash = p.r.percent > 0;
-      return {
-        userId: p.user._id,
-        rankTitle: p.r.title,
-        rewardName: p.r.reward,
-        rewardAmount: isCash ? paidOf.get(p) : 0,
-        rewardWorth: isCash ? round((p.r.business * p.r.percent) / 100) : 0,
-        status: isCash ? "delivered" : "pending",
-        strongLegBusiness: p.power,
-        otherLegsBusiness: p.weak,
-        totalBusiness: p.volume,
-        requiredTotalBusiness: p.r.business,
-        achievedAt: new Date(),
-      };
-    }),
-  );
-  await applyCredits(plan);
-
-  // Latest milestone as the member's current award
+  // Latest milestone as the member's current award (the rank comes from salary)
   const latest = new Map();
   for (const p of pending) latest.set(String(p.user._id), p.r.reward);
   await UserModel.bulkWrite(
     [...latest].map(([id, reward]) => ({
       updateOne: {
         filter: { _id: id },
-        update: { $set: { currentRank: reward, rankAchievedDate: new Date() } },
+        update: { $set: { currentAward: reward } },
       },
     })),
   );

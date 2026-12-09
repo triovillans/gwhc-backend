@@ -14,6 +14,7 @@ import RankReward from "../models/rankreward.model.js";
 import { levelsUnlocked, matchingVolume, isPackageAmount, isCapped } from "../utils/planConfig.js";
 import { distributePackageIncome } from "../utils/packageIncome.js";
 import { distributeDailyROI } from "../utils/distributeDailyROI.js";
+import { distributeRoiLevelIncome } from "../utils/roiLevelIncome.js";
 import { checkAndDistributeTeamRewards } from "../utils/teamRewards.js";
 import { makeInvestment, makeInvestmentByPackageWallet, getPlanConfig } from "../controllers/user.controller.js";
 
@@ -102,55 +103,107 @@ test("ROI: nothing on Saturday / Sunday", async () => {
   assert.equal(await RoiModel.countDocuments(), 0);
 });
 
-// ---------- 3. Direct + Level income ----------
-test("direct + level: sponsor gets 10% + 3%, level 2 opens with 1 direct, level 3 needs 2", async () => {
-  const [top, mid, sponsor] = await chain(3); // each has 1 direct
+// ---------- 2b. ROI level income (50% of ROI over 10 levels) ----------
+test("ROI level: 50% of ROI to 10 uplines, 4.5%×8 then 7% at levels 9 and 10", async () => {
+  const users = await chain(11);
+  for (const u of users.slice(0, 10)) for (let i = 0; i < 4; i++) await user(u); // 5 directs each
+  const earner = users[10];
+  await invest(earner, 1000); // ROI 5/day
+
+  const res = await distributeDailyROI(MON);
+  assert.equal(res.roiTotal, 5);
+  assert.equal(res.roiLevel.total, 2.5); // 50% of 5
+
+  const rows = await LevelIncome.find({ fromUserId: earner._id, type: "roi" }).sort({ level: 1 }).lean();
+  assert.deepEqual(rows.map((r) => r.amount), [0.225, 0.225, 0.225, 0.225, 0.225, 0.225, 0.225, 0.225, 0.35, 0.35]);
+  assert.deepEqual(rows.map((r) => String(r.userId)), users.slice(0, 10).reverse().map((u) => String(u._id)));
+
+  const sponsor = await fresh(users[9]);
+  assert.equal(sponsor.roiLevelIncome, 0.225);
+  assert.equal(sponsor.levelIncome, 0); // package level income untouched
+  assert.equal(sponsor.incomeWallet, 0.225); // ROI level → Income Wallet
+  assert.equal(sponsor.mainWallet, 0);
+  assert.equal(sponsor.capEarned, 0.225);
+});
+
+test("ROI level: once per day, every working day, nothing on weekend", async () => {
+  const sponsor = await user(null);
+  const earner = await user(sponsor);
+  await invest(earner, 1000);
+  await distributeDailyROI(MON);
+  assert.equal((await distributeDailyROI(MON)).roiLevel.count, 0); // same-day re-run
+  await distributeDailyROI(TUE);
+  await distributeDailyROI(SAT);
+  assert.equal((await fresh(sponsor)).roiLevelIncome, 0.45); // 2 × 4.5% of 5
+});
+
+test("ROI level: 1 direct opens 2 levels, inactive upline gets nothing", async () => {
+  const [l3, l2, l1] = await chain(3); // each has 1 direct
+  const inactive = await user(l1, { active: false }); // does not unlock l1's levels
+  await user(l1); // l1: 1 active direct → 2 levels
+  const earner = await user(inactive);
+  await invest(earner, 1000);
+  await distributeDailyROI(MON);
+  assert.equal((await fresh(inactive)).roiLevelIncome, 0); // level 1, inactive
+  assert.equal((await fresh(l1)).roiLevelIncome, 0.225); // level 2, 1 direct
+  assert.equal((await fresh(l2)).roiLevelIncome, 0); // level 3 locked
+  assert.equal((await fresh(l3)).roiLevelIncome, 0);
+});
+
+test("ROI level: stops at the upline's 2× cap", async () => {
+  const sponsor = await user(null, { capEarned: 199.9 }); // cap = 200
+  const earner = await user(sponsor);
+  await invest(earner, 1000);
+  await distributeDailyROI(MON);
+  const s = await fresh(sponsor);
+  assert.equal(s.roiLevelIncome, 0.1);
+  assert.equal(s.capEarned, 200);
+});
+
+test("ROI level: catches up from today's ROI if an earlier run stopped", async () => {
+  const sponsor = await user(null);
+  const earner = await user(sponsor);
+  await RoiModel.create({ userId: earner._id, investmentId: earner._id, roiAmount: 5, roiPercent: 0.5, status: "credited", createdAt: MON });
+  assert.equal((await distributeRoiLevelIncome(MON)).total, 0.225);
+  assert.equal((await distributeRoiLevelIncome(MON)).count, 0);
+});
+
+// ---------- 3. Direct income (no level income on packages) ----------
+test("direct: sponsor gets 5%, no level income to anyone on a package", async () => {
+  const [top, mid, sponsor] = await chain(3);
+  for (const u of [top, mid, sponsor]) for (let i = 0; i < 4; i++) await user(u); // all levels open
   const buyer = await user(sponsor);
   await buy(buyer, 100);
 
   const s = await fresh(sponsor);
-  assert.equal(s.directReferalAmount, 10);
-  assert.equal(s.levelIncome, 3);
-  assert.equal(s.mainWallet, 13);
-  assert.equal((await fresh(mid)).levelIncome, 2); // level 2
-  assert.equal((await fresh(top)).levelIncome, 0); // level 3 locked (1 direct)
+  assert.equal(s.directReferalAmount, 5);
+  assert.equal(s.incomeWallet, 5); // direct → Income Wallet
+  assert.equal(s.mainWallet, 0);
+  assert.equal(s.levelIncome, 0);
+  assert.equal((await fresh(mid)).incomeWallet, 0);
+  assert.equal((await fresh(top)).incomeWallet, 0);
   assert.equal(await ReferralBonus.countDocuments(), 1);
+  assert.equal(await LevelIncome.countDocuments(), 0);
 });
 
-test("level: all 10 levels pay 3/2/0.5×6/1/1% with 5 directs each", async () => {
-  const users = await chain(11);
-  for (const u of users.slice(0, 10)) for (let i = 0; i < 4; i++) await user(u);
-  await buy(users[10], 100);
-
-  const rows = await LevelIncome.find({ fromUserId: users[10]._id }).sort({ level: 1 }).lean();
-  assert.deepEqual(rows.map((r) => r.amount), [3, 2, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 1, 1]);
-  assert.deepEqual(rows.map((r) => String(r.userId)), users.slice(0, 10).reverse().map((u) => String(u._id)));
+test("direct: inactive sponsor gets nothing", async () => {
+  const sponsor = await user(null, { active: false });
+  await buy(await user(sponsor), 100);
+  assert.equal((await fresh(sponsor)).incomeWallet || 0, 0);
+  assert.equal(await ReferralBonus.countDocuments(), 0);
 });
 
-test("level: inactive direct does not unlock levels, inactive upline gets nothing", async () => {
-  const top = await user(null);
-  const mid = await user(top, { active: false });
-  const sponsor = await user(mid);
-  await user(sponsor, { active: false });
-  const buyer = await user(sponsor);
-  await buy(buyer, 100);
-  assert.equal((await fresh(mid)).levelIncome, 0);
-  assert.equal((await fresh(top)).levelIncome, 0); // level 3, 1 direct (mid) inactive
-  assert.equal((await fresh(sponsor)).mainWallet, 13);
-});
-
-test("direct + level: paid on every retopup too, on its amount", async () => {
+test("direct: paid on every retopup too, on its amount", async () => {
   const sponsor = await user(null);
   const buyer = await user(sponsor);
   await buy(buyer, 100);
   await buy(buyer, 200); // retopup
-  assert.equal((await fresh(sponsor)).directReferalAmount, 30);
-  assert.equal((await fresh(sponsor)).levelIncome, 9);
+  assert.equal((await fresh(sponsor)).directReferalAmount, 15);
 });
 
-// ---------- 4. 3× cap & Retopup ----------
-test("cap: ROI stops at 3× and the package completes", async () => {
-  const a = await user(null, { capEarned: 299.8 }); // cap = 300
+// ---------- 4. 2× cap & Retopup ----------
+test("cap: ROI stops at 2× and the package completes", async () => {
+  const a = await user(null, { capEarned: 199.8 }); // cap = 200
   const inv = await invest(a, 100);
   assert.equal((await distributeDailyROI(MON)).roiTotal, 0.2);
   assert.equal((await Investment.findById(inv._id)).status, "completed");
@@ -159,28 +212,28 @@ test("cap: ROI stops at 3× and the package completes", async () => {
 });
 
 test("cap: all income counts; capped sponsor gets nothing, packages complete", async () => {
-  const sponsor = await user(null, { capEarned: 295 });
+  const sponsor = await user(null, { capEarned: 198 }); // cap = 200
   const inv = await invest(sponsor, 100);
   const buyer = await user(sponsor);
-  await buy(buyer, 100); // 10 direct + 3 level, only 5 fits
+  await buy(buyer, 100); // 5 direct, only 2 fits
 
   const s = await fresh(sponsor);
-  assert.equal(s.mainWallet, 5);
-  assert.equal(s.capEarned, 300);
+  assert.equal(s.incomeWallet, 2);
+  assert.equal(s.capEarned, 200);
   assert.equal((await Investment.findById(inv._id)).status, "completed");
 
   await buy(await user(sponsor), 100);
-  assert.equal((await fresh(sponsor)).mainWallet, 5);
+  assert.equal((await fresh(sponsor)).incomeWallet, 2);
 });
 
 test("cap: Retopup reopens income and ROI runs on the new package only", async () => {
-  const a = await user(null, { capEarned: 300 });
+  const a = await user(null, { capEarned: 200 }); // cap = 200, reached
   await invest(a, 100, { status: "completed" });
   const buyer = await user(a);
   await buy(buyer);
-  assert.equal((await fresh(a)).mainWallet, 0); // capped
+  assert.equal((await fresh(a)).incomeWallet, 0); // capped
 
-  // Retopup $100 → cap becomes 600
+  // Retopup $100 → cap becomes 400
   await UserModel.updateOne({ _id: a._id }, { $inc: { totalInvestment: 100 } });
   const top = await invest(a, 100);
   assert.ok(!isCapped(await fresh(a)));
@@ -189,7 +242,8 @@ test("cap: Retopup reopens income and ROI runs on the new package only", async (
   const roi = await RoiModel.find({ userId: a._id }).lean();
   assert.deepEqual(roi.map((r) => [String(r.investmentId), r.roiAmount]), [[String(top._id), 0.5]]);
   await buy(buyer);
-  assert.equal((await fresh(a)).mainWallet, 13.5);
+  const after = await fresh(a);
+  assert.deepEqual([after.mainWallet, after.incomeWallet], [0.5, 5]); // ROI | direct 5%
 });
 
 // ---------- 5. Team business rewards (40:60) ----------
@@ -207,7 +261,7 @@ test("rewards: $1K → 5% ($50) once, credited", async () => {
   assert.equal((await checkAndDistributeTeamRewards()).awarded, 0);
   const u = await fresh(leader);
   assert.equal(u.rewardIncome, 50);
-  assert.equal(u.mainWallet, 50);
+  assert.equal(u.incomeWallet, 50);
   assert.equal(u.capEarned, 50);
 });
 
@@ -220,7 +274,8 @@ test("rewards: power 5000 / weaker 4500 → volume 7500 = $1K + $3K cash + local
     [["TEAM_1K", 50, "delivered"], ["TEAM_3K", 150, "delivered"], ["TEAM_5K", 0, "pending"]],
   );
   assert.equal((await fresh(leader)).rewardIncome, 200);
-  assert.equal((await fresh(leader)).currentRank, "Local tour");
+  assert.equal((await fresh(leader)).currentAward, "Local tour");
+  assert.equal((await fresh(leader)).currentRank, "None"); // rank comes from salary only
 });
 
 test("rewards: power leg alone does not qualify (needs 60% from weaker legs)", async () => {
@@ -245,9 +300,10 @@ test("T&C: plan config exposes the rules", async () => {
   );
   const d = body.data;
   assert.equal(d.PACKAGE.price, 100);
-  assert.equal(d.DIRECT_INCOME_PERCENT, 10);
-  assert.equal(d.LEVEL_INCOME_PERCENTS.reduce((a, b) => a + b), 10);
-  assert.equal(d.CAP_MULTIPLIER, 3);
+  assert.equal(d.DIRECT_INCOME_PERCENT, 5);
+  assert.equal(d.LEVEL_INCOME_PERCENTS, undefined);
+  assert.equal(d.ROI_LEVEL_INCOME_PERCENTS.reduce((a, b) => a + b), 50);
+  assert.equal(d.CAP_MULTIPLIER, 2);
   assert.deepEqual(d.MATCHING_RATIO, { power: 40, weak: 60 });
   assert.equal(d.WITHDRAWAL_FEE_PERCENT, 10);
   assert.equal(d.isCapped, undefined);

@@ -71,9 +71,14 @@ test("dashboard: incomes, cap, levels, legs and reward states in one call", asyn
   assert.equal(data.matching.volume, 666.6667);
   assert.equal(data.rewards[0].state, "in_progress");
   assert.equal(data.rewards[1].state, "locked");
-  assert.equal(data.incomes.direct, 70); // 10% of 400 + 300
-  assert.equal(data.cap.limit, 300);
+  assert.equal(data.incomes.direct, 35); // 5% of 400 + 300
+  assert.equal(data.cap.limit, 200); // 2 × $100
   assert.ok(data.schedule.nextRewardCheckAt);
+  // Direct + level income sit in the Income Wallet, nothing in the ROI Wallet yet
+  assert.equal(data.wallets.income.balance, data.incomes.direct + data.incomes.level);
+  assert.equal(data.wallets.main.balance, 0);
+  assert.deepEqual([data.withdrawal.main.label, data.withdrawal.main.period], ["ROI Wallet", "month"]);
+  assert.deepEqual([data.withdrawal.income.label, data.withdrawal.income.period], ["Income Wallet", "week"]);
 });
 
 test("dashboard: qualified reward shows credit time, then credited after the check", async () => {
@@ -101,7 +106,7 @@ test("ledger: merges sources, labels re-topups, newest first", async () => {
   await Withdrawal.create({ userId: me._id, amount: 10, userWalletAddress: "0x1" });
 
   const mine = (await call(P.getMyLedger, { user: { _id: me._id } })).data;
-  assert.deepEqual([...new Set(mine.map((r) => r.type))].sort(), ["Direct Income", "Level Income", "Withdrawal"]);
+  assert.deepEqual([...new Set(mine.map((r) => r.type))].sort(), ["Direct Income", "ROI Level Income", "Withdrawal"]);
   assert.match(mine.find((r) => r.type === "Direct Income").ref, new RegExp(d.username));
 
   const theirs = (await call(P.getMyLedger, { user: { _id: d._id }, query: { types: "package,roi" } })).data;
@@ -124,7 +129,7 @@ test("admin: overview, members, matching, rewards, deliver", async () => {
   const me = await user(null);
   await buy(await user(me, 1000), 1000);
   await buy(await user(me, 1500), 1500);
-  await UserModel.updateOne({ _id: me._id }, { capEarned: 300 }); // capped
+  await UserModel.updateOne({ _id: me._id }, { capEarned: 200 }); // capped (2 × $100)
   await checkAndDistributeTeamRewards();
 
   const o = (await call(P.adminOverview)).data;

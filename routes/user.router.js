@@ -17,6 +17,8 @@ import {
   sendOtpForWithdrwal,
   uploadBannerBlink,
   setWalletAddress,
+  getWithdrawalAddress,
+  saveWithdrawalAddress,
   userLogin,
   userLogout,
   userRegister,
@@ -96,6 +98,9 @@ router.post("/verify-email", IsAuthenticated, verifyEmail);
 router.post("/add-email", IsAuthenticated, addEmail);
 // router.get("/send-otp", IsAuthenticated, sendOtpForWithdrwal);
 router.post("/set-wallet", IsAuthenticated, setWalletAddress);
+// BEP-20 USDT withdrawal address (login password, no OTP)
+router.get("/withdrawal-address", IsAuthenticated, getWithdrawalAddress);
+router.post("/withdrawal-address", IsAuthenticated, saveWithdrawalAddress);
 router.get("/income-summary", IsAuthenticated, getIncomeSummary);
 router.post("/update", IsAuthenticated, updateUserProfile);
 router.post("/change-password", IsAuthenticated, changePassword);

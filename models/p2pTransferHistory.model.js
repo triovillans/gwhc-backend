@@ -14,7 +14,7 @@ const p2pTransferHistorySchema = new mongoose.Schema(
     },
     type: {
       type: String,
-      enum: ["mainWallet", "packageWallet"],
+      enum: ["mainWallet", "incomeWallet", "packageWallet"],
       default: "user",
     },
     senderUsername: { type: String, required: true },

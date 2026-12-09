@@ -415,12 +415,10 @@ import Withdrawal from "../models/withdrwal.model.js";
 import Settings from "../models/settings.model.js";
 import UserModel from "../models/user.model.js";
 import MinMaxTransaction from "../models/minMaxTransaction.model.js";
-import { MIN_WITHDRAWAL, WITHDRAWAL_FEE_PERCENT, isCapped } from "../utils/planConfig.js";
+import { MIN_WITHDRAWAL, WITHDRAWAL_FEE_PERCENT, CAP_MULTIPLIER, isCapped, walletByName, WALLETS } from "../utils/planConfig.js";
 import bcrypt from "bcrypt";
-import {
-  isWithdrawalDay,
-  WITHDRAWAL_DAYS_MESSAGE,
-} from "../utils/withdrawalDays.js";
+import { withdrawalStatus } from "../utils/withdrawalDays.js";
+import { slipUrlOf, removeSlip } from "../utils/slipUpload.js";
 
 dotenv.config();
 
@@ -603,22 +601,24 @@ export const processWithdrawal = async (req, res) => {
   const userId = req.user._id;
 
   try {
-    const { userWalletAddress, amount, loginPassword, otp } = req.body;
-    console.log(req.body);
+    const { amount, loginPassword } = req.body;
 
-    // ✅ Required fields
-    if (!userWalletAddress || !amount || !loginPassword || !otp) {
+    // ✅ Required fields (no OTP; the address is the saved withdrawal address)
+    if (!amount || !loginPassword) {
       return res.status(400).json({
         success: false,
-        message: "All fields are required (wallet, amount, password, OTP)",
+        message: "All fields are required (amount, password)",
       });
     }
 
-    // ✅ Withdrawals only on Saturday / Sunday
-    if (!isWithdrawalDay()) {
-      return res
-        .status(400)
-        .json({ success: false, message: WITHDRAWAL_DAYS_MESSAGE });
+    // ✅ Wallet: "main" (ROI Wallet, monthly) or "income" (Income Wallet,
+    // weekly on Sat / Sun). Old clients send nothing → ROI Wallet.
+    const w = req.body.wallet === undefined ? WALLETS.main : walletByName(req.body.wallet);
+    if (!w) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid wallet. Use "main" (ROI Wallet) or "income" (Income Wallet).',
+      });
     }
 
     // ✅ Find User
@@ -629,33 +629,11 @@ export const processWithdrawal = async (req, res) => {
         .json({ success: false, message: "User not found" });
     }
 
-    // ✅ Check OTP
-    if (!user.otp || !user.otpExpiresAt) {
-      return res.status(400).json({
-        success: false,
-        message: "OTP not requested or expired. Please request again.",
-      });
+    // ✅ Wallet window: day and 1 withdrawal per period
+    const status = withdrawalStatus(w, user);
+    if (!status.open) {
+      return res.status(400).json({ success: false, message: status.message, nextOpenAt: status.nextOpenAt });
     }
-
-    // ✅ Check if OTP expired
-    if (user.otpExpiresAt < Date.now()) {
-      return res.status(400).json({
-        success: false,
-        message: "OTP expired. Please request new OTP.",
-      });
-    }
-
-    // ✅ Match OTP (string compare)
-    if (String(user.otp) !== String(otp)) {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid OTP",
-      });
-    }
-
-    // ✅ Clear OTP after successful verification
-    user.otp = null;
-    user.otpExpiresAt = null;
 
     // ✅ Blocked?
     if (user.withdrawalBlock) {
@@ -666,12 +644,11 @@ export const processWithdrawal = async (req, res) => {
       });
     }
 
-    // ✅ 3× cap reached: withdrawal opens again only after a Retopup
+    // ✅ income cap reached: withdrawal opens again only after a Retopup
     if (isCapped(user)) {
       return res.status(403).json({
         success: false,
-        message:
-          "Your 3x income cap is reached. Please Retopup your package to withdraw again.",
+        message: `Your ${CAP_MULTIPLIER}x income cap is reached. Please Retopup your package to withdraw again.`,
       });
     }
 
@@ -683,11 +660,22 @@ export const processWithdrawal = async (req, res) => {
         .json({ success: false, message: "Invalid login password" });
     }
 
-    // ✅ Wallet validation
-    if (!isAddress(userWalletAddress)) {
-      return res
-        .status(400)
-        .json({ success: false, message: "Invalid wallet address" });
+    // ✅ Paid only to the saved BEP-20 USDT withdrawal address
+    const userWalletAddress = user.withdrawalAddress;
+    if (!userWalletAddress || !isAddress(userWalletAddress)) {
+      return res.status(400).json({
+        success: false,
+        message: "Please add your BEP-20 USDT withdrawal address first.",
+      });
+    }
+    if (
+      req.body.userWalletAddress &&
+      String(req.body.userWalletAddress).toLowerCase() !== userWalletAddress.toLowerCase()
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Withdrawals are paid only to your saved BEP-20 USDT address.",
+      });
     }
 
     // ✅ Validate Amount
@@ -700,43 +688,28 @@ export const processWithdrawal = async (req, res) => {
     }
 
     // ✅ Balance Check
-    if (!user.mainWallet || user.mainWallet < numericAmount) {
+    if (!user[w.field] || user[w.field] < numericAmount) {
       return res
         .status(400)
-        .json({ success: false, message: "Insufficient balance" });
-    }
-
-    // ✅ 1 withdrawal per day (IST day)
-    const IST_OFFSET = 5.5 * 60 * 60 * 1000;
-    const nowIST = new Date(Date.now() + IST_OFFSET);
-    nowIST.setUTCHours(0, 0, 0, 0);
-    const startOfTodayIST = new Date(nowIST.getTime() - IST_OFFSET);
-
-    if (user.lastWithdrawalDate && user.lastWithdrawalDate >= startOfTodayIST) {
-      return res.status(400).json({
-        success: false,
-        message: "Only 1 withdrawal is allowed per day. Please try again tomorrow.",
-      });
+        .json({ success: false, message: `Insufficient balance in ${w.label}` });
     }
 
     // ✅ Deduct Amount — atomic, so parallel requests can't both pass the
-    // daily limit or overdraw the balance
+    // once-per-period limit or overdraw the wallet
+    const now = new Date();
     const updated = await UserModel.findOneAndUpdate(
       {
         _id: userId,
-        mainWallet: { $gte: numericAmount },
-        $or: [
-          { lastWithdrawalDate: null },
-          { lastWithdrawalDate: { $lt: startOfTodayIST } },
-        ],
+        [w.field]: { $gte: numericAmount },
+        $or: [{ [w.lastField]: null }, { [w.lastField]: { $lt: status.periodStart } }],
       },
       {
         $inc: {
-          mainWallet: -numericAmount,
+          [w.field]: -numericAmount,
           totalPayouts: numericAmount,
           withdrawalCount: 1,
         },
-        $set: { lastWithdrawalDate: new Date(), otp: null, otpExpiresAt: null },
+        $set: { [w.lastField]: now, lastWithdrawalDate: now },
       },
       { new: true },
     );
@@ -744,8 +717,7 @@ export const processWithdrawal = async (req, res) => {
     if (!updated) {
       return res.status(400).json({
         success: false,
-        message:
-          "Only 1 withdrawal is allowed per day, or balance is insufficient.",
+        message: `Only 1 ${w.label} withdrawal is allowed per ${w.period}, or balance is insufficient.`,
       });
     }
 
@@ -757,6 +729,7 @@ export const processWithdrawal = async (req, res) => {
     // ✅ Create withdrawal request
     const withdrawal = await Withdrawal.create({
       userId,
+      wallet: w.key,
       amount: numericAmount,
       userWalletAddress,
       networkType: "BEP20",
@@ -780,31 +753,33 @@ export const processWithdrawal = async (req, res) => {
   }
 };
 
+// POST /admin/withdrawal-approve: JSON or multipart (optional file "slip" =
+// payment slip, shown to the member in their withdrawal history)
 export const approveWithdrawal = async (req, res) => {
   const { withdrawalId, txHash } = req.body;
+  const slipUrl = slipUrlOf(req.file);
+  const fail = (code, message) => {
+    removeSlip(slipUrl); // uploaded file is not kept when nothing is approved
+    return res.status(code).json({ message, success: false });
+  };
 
-  if (!withdrawalId)
-    return res
-      .status(400)
-      .json({ message: "Withdrawal ID required", success: false });
+  if (!withdrawalId) return fail(400, "Withdrawal ID required");
 
   try {
     const withdrawal = await Withdrawal.findById(withdrawalId);
-    if (!withdrawal)
-      return res
-        .status(404)
-        .json({ message: "Withdrawal not found", success: false });
+    if (!withdrawal) return fail(404, "Withdrawal not found");
 
     if (withdrawal.status !== "pending" && withdrawal.status !== "processing")
-      return res.status(400).json({
-        message: `Withdrawal is already ${withdrawal.status}`,
-        success: false,
-      });
+      return fail(400, `Withdrawal is already ${withdrawal.status}`);
 
     withdrawal.status = "approved";
     withdrawal.transactionHash = txHash || null;
     withdrawal.processedAt = new Date();
     withdrawal.processedBy = req.user?.email || "Admin";
+    if (slipUrl) {
+      withdrawal.slipUrl = slipUrl;
+      withdrawal.slipUploadedAt = new Date();
+    }
     await withdrawal.save();
 
     return res.status(200).json({
@@ -818,6 +793,32 @@ export const approveWithdrawal = async (req, res) => {
       message: "Server error during approval",
       success: false,
     });
+  }
+};
+
+// POST /admin/withdrawals/:id/slip (multipart, file "slip"): add or replace
+// the payment slip of an approved withdrawal
+export const uploadWithdrawalSlip = async (req, res) => {
+  const slipUrl = slipUrlOf(req.file);
+  if (!slipUrl) return res.status(400).json({ success: false, message: "Slip file is required (field \"slip\")" });
+  try {
+    const withdrawal = await Withdrawal.findById(req.params.id);
+    if (!withdrawal || withdrawal.status !== "approved") {
+      removeSlip(slipUrl);
+      return res.status(withdrawal ? 400 : 404).json({
+        success: false,
+        message: withdrawal ? "Slip can be added only to an approved withdrawal" : "Withdrawal not found",
+      });
+    }
+    const old = withdrawal.slipUrl;
+    withdrawal.slipUrl = slipUrl;
+    withdrawal.slipUploadedAt = new Date();
+    await withdrawal.save();
+    if (old && old !== slipUrl) removeSlip(old);
+    return res.status(200).json({ success: true, message: "Slip uploaded", data: { slipUrl } });
+  } catch (error) {
+    removeSlip(slipUrl);
+    return res.status(500).json({ success: false, message: "Server error during slip upload" });
   }
 };
 
@@ -845,25 +846,27 @@ export const rejectWithdrawal = async (req, res) => {
     withdrawal.error = "Rejected by admin";
     await withdrawal.save();
 
-    // Rollback user balance (withdrawals are deducted from mainWallet)
+    // Rollback to the wallet it was paid from
+    const w = WALLETS[withdrawal.wallet] || WALLETS.main;
     await UserModel.updateOne(
       { _id: withdrawal.userId },
       {
         $inc: {
-          mainWallet: withdrawal.amount,
+          [w.field]: withdrawal.amount,
           totalPayouts: -withdrawal.amount,
           withdrawalCount: -1,
         },
       },
     );
 
-    // A rejected request shouldn't use up the user's 1 withdrawal for the day
+    // A rejected request shouldn't use up the wallet's 1 withdrawal of the
+    // month / week
     await UserModel.updateOne(
       {
         _id: withdrawal.userId,
-        lastWithdrawalDate: { $lte: withdrawal.createdAt },
+        [w.lastField]: { $lte: withdrawal.createdAt },
       },
-      { $set: { lastWithdrawalDate: null } },
+      { $set: { [w.lastField]: null } },
     );
 
     return res.status(200).json({

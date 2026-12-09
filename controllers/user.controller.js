@@ -5,6 +5,7 @@ import { buildTree, getTree } from "../utils/BinaryTree.js";
 import { getBinaryDownline } from "../utils/Downline.js";
 import Investment from "../models/investment.model.js";
 import bcrypt from "bcrypt";
+import { isAddress, getAddress } from "ethers";
 import Aroi from "../models/roi.model.js";
 import crypto from "crypto";
 import Plan from "../models/plan.model.js";
@@ -29,6 +30,7 @@ import P2PTransferHistory from "../models/p2pTransferHistory.model.js";
 import PackageWallet from "../models/packageWallet.model.js";
 import UserInvestmentHistory from "../models/UserInvestmentHistory.model.js";
 import { distributePackageIncome } from "../utils/packageIncome.js";
+import { activatePackage } from "../utils/activatePackage.js";
 import * as PLAN from "../utils/planConfig.js";
 import {
   verifyUsdtDeposit,
@@ -43,8 +45,7 @@ import {
 import UsdtDeposit from "../models/usdtDeposit.model.js";
 import { loadUserStats } from "../utils/network.js";
 import {
-  isWithdrawalDay,
-  WITHDRAWAL_DAYS_MESSAGE,
+  withdrawalStatus,
 } from "../utils/withdrawalDays.js";
 export const findAvailablePositionUnderUser = async (parentId, position) => {
   const queue = [parentId];
@@ -873,7 +874,7 @@ export const getUsdtDepositHistory = asyncHandler(async (req, res) => {
   res.status(200).json({ success: true, data });
 });
 
-// Logged-in user's progress: open levels, 3× cap, 40:60 matching, rewards
+// Logged-in user's progress: open levels, 2× cap, 40:60 matching, rewards
 export const getPlanStatus = asyncHandler(async (req, res) => {
   const [stats, me, achieved] = await Promise.all([
     loadUserStats(req.user._id),
@@ -893,7 +894,7 @@ export const getPlanStatus = asyncHandler(async (req, res) => {
     success: true,
     data: {
       stats,
-      levels: PLAN.LEVEL_INCOME_PERCENTS.map((percent, i) => ({
+      levels: PLAN.ROI_LEVEL_INCOME_PERCENTS.map((percent, i) => ({
         level: i + 1,
         percent,
         directsNeeded: Math.ceil((i + 1) / PLAN.LEVELS_PER_DIRECT),
@@ -938,264 +939,56 @@ export const makeInvestment = asyncHandler(async (req, res) => {
   const { amount } = await verifyUsdtDeposit(txHash);
   assertMinInvestment(amount);
 
-  const session = await mongoose.startSession();
   try {
-    session.startTransaction();
-
-    const user = await UserModel.findById(userId, "sponserId position").session(session);
-    if (!user) throw new CustomError("User not found", 404);
-
-    const [investment] = await Investment.create(
-      [{ userId, investmentAmount: amount, txResponse: txHash, status: "active", type: "usdt" }],
-      { session },
-    );
-
-    await UserModel.updateOne(
-      { _id: userId },
-      {
-        $push: { investments: investment._id },
-        $inc: { totalInvestment: amount },
-        $set: { isVerified: true, status: true, activeItself: true },
-      },
-      { session },
-    );
-
-    // Upline business (one bulk write instead of a save per upline)
-    const bulkOps = [];
-    const visited = new Set([String(userId)]);
-    let childPosition = user.position;
-    let uplineId = user.sponserId;
-    while (uplineId && !visited.has(String(uplineId))) {
-      visited.add(String(uplineId));
-      const upline = await UserModel.findById(uplineId, "sponserId position").session(session);
-      if (!upline) break;
-      bulkOps.push({
-        updateOne: {
-          filter: { _id: upline._id },
-          update: { $inc: buildBusinessUpdate((childPosition || "").toLowerCase(), amount) },
-        },
-      });
-      childPosition = upline.position;
-      uplineId = upline.sponserId;
-    }
-    if (bulkOps.length) await UserModel.bulkWrite(bulkOps, { session });
-
-    await distributePackageIncome({
-      fromUserId: userId,
-      investmentId: investment._id,
-      amount,
-      session,
-    });
-
-    await session.commitTransaction();
+    const investment = await activatePackage({ userId, amount, type: "usdt", txResponse: txHash });
     res.status(201).json({ success: true, message: "Investment successful", investment });
   } catch (err) {
-    if (session.inTransaction()) await session.abortTransaction();
     if (err?.code === 11000) throw new CustomError("This transaction is already used", 409);
     throw err;
-  } finally {
-    session.endSession();
   }
 });
 
 const generateTxHash = () => "0x" + crypto.randomBytes(16).toString("hex");
 
-const buildBusinessUpdate = (position, amount) => {
-  const inc = {
-    "business.totalBusiness": amount,
-  };
+export const makeInvestmentByPackageWallettoUser = asyncHandler(async (req, res) => {
+  assertMinInvestment(req.body.amount);
+  const { amount, username, type } = req.body;
+  if (type?.trim() !== "packageWallet") throw new CustomError("Invalid wallet type", 400);
 
-  if (position === "left") {
-    inc["business.leftBusiness"] = amount;
-    inc["business.monthlyLeft"] = amount;
-  } else if (position === "right") {
-    inc["business.rightBusiness"] = amount;
-    inc["business.monthlyRight"] = amount;
-  }
+  const senderId = req.user?._id;
+  if (!senderId) throw new CustomError("Unauthorized", 401);
+  const investAmount = Number(amount);
 
-  return inc;
-};
-export const makeInvestmentByPackageWallettoUser = asyncHandler(
-  async (req, res) => {
-    assertMinInvestment(req.body.amount);
-    const session = await mongoose.startSession();
-    session.startTransaction();
+  const receiver = await UserModel.findOne({ username }, "_id username").lean();
+  if (!receiver) throw new CustomError("Receiver user not found", 404);
 
-    try {
-      const { amount, username, type } = req.body;
-      const walletType = type?.trim();
+  const finalTxResponse = generateTxHash();
+  const investment = await activatePackage({
+    userId: receiver._id,
+    amount: investAmount,
+    type: "packageWallet",
+    txResponse: finalTxResponse,
+    debit: { userId: senderId, field: "packageWallet" },
+    fundedBy: senderId,
+    history: {
+      fromUser: senderId,
+      toUser: receiver._id,
+      toUsername: receiver.username,
+      type: "investment",
+      walletType: "packageWallet",
+      status: "success",
+    },
+  });
 
-      if (!["packageWallet"].includes(walletType)) {
-        throw new CustomError("Invalid wallet type", 400);
-      }
-
-      const senderId = req.user?._id;
-
-      if (!senderId) throw new CustomError("Unauthorized", 401);
-
-      // ✅ WALLET TYPE VALIDATION
-      const WALLET_MAP = {
-        packageWallet: "packageWallet",
-      };
-
-      const senderWalletField = WALLET_MAP[type];
-      if (!senderWalletField) {
-        throw new CustomError("Invalid wallet type", 400);
-      }
-
-      const investAmount = Number(amount);
-      if (!investAmount || investAmount <= 0) {
-        throw new CustomError("Valid amount is required", 400);
-      }
-
-      const sender = await UserModel.findById(
-        senderId,
-        `${senderWalletField} otp otpExpiresAt tnxPassword`,
-      ).session(session);
-
-      if (!sender) throw new CustomError("Sender not found", 404);
-
-      const walletBalance = Number(sender[senderWalletField] || 0);
-      if (walletBalance < investAmount) {
-        throw new CustomError("Insufficient wallet balance", 400);
-      }
-
-      // 🔹 RECEIVER
-      const receiver = await UserModel.findOne(
-        { username },
-        "username sponserId position investments totalInvestment isVerified activeItself",
-      ).session(session);
-
-      if (!receiver) {
-        throw new CustomError("Receiver user not found", 404);
-      }
-
-      const finalTxResponse = generateTxHash();
-
-      // ✅ CREATE INVESTMENT
-      const [investment] = await Investment.create(
-        [
-          {
-            userId: receiver._id,
-            investmentAmount: investAmount,
-            txResponse: finalTxResponse,
-            status: "active",
-            type,
-            investmentDate: new Date(),
-            fundedBy: senderId,
-          },
-        ],
-        { session },
-      );
-
-      // ✅ USER INVESTMENT HISTORY
-      await UserInvestmentHistory.create(
-        [
-          {
-            fromUser: senderId,
-            toUser: receiver._id,
-            toUsername: receiver.username,
-            amount: investAmount,
-            type: "investment",
-            walletType: type,
-            investmentId: investment._id,
-            txHash: finalTxResponse,
-            status: "success",
-          },
-        ],
-        { session },
-      );
-
-      // ✅ SENDER WALLET MINUS (DYNAMIC)
-      await UserModel.updateOne(
-        { _id: senderId },
-        {
-          $inc: { [senderWalletField]: -investAmount },
-        },
-        { session },
-      );
-
-      // ✅ RECEIVER UPDATE
-      await UserModel.updateOne(
-        { _id: receiver._id },
-        {
-          $push: { investments: investment._id },
-          $inc: { totalInvestment: investAmount },
-          $set: {
-            isVerified: true,
-            status: true,
-            activeItself: true,
-          },
-        },
-        { session },
-      );
-
-      // 🔁 UPLINE BUSINESS
-      let childPosition = receiver.position;
-      let uplineId = receiver.sponserId;
-      const bulkOps = [];
-      const visited = new Set();
-
-      while (uplineId) {
-        if (visited.has(String(uplineId))) break;
-        visited.add(String(uplineId));
-
-        const upline = await UserModel.findById(
-          uplineId,
-          "sponserId isVerified activeItself position",
-        ).session(session);
-
-        if (!upline) break;
-
-        if (upline.isVerified || upline.activeItself) {
-          bulkOps.push({
-            updateOne: {
-              filter: { _id: upline._id },
-              update: {
-                $inc: buildBusinessUpdate(
-                  (childPosition || "").toLowerCase(),
-                  investAmount,
-                ),
-              },
-            },
-          });
-        }
-
-        childPosition = upline.position;
-        uplineId = upline.sponserId;
-      }
-
-      if (bulkOps.length > 0) {
-        await UserModel.bulkWrite(bulkOps, { session });
-      }
-
-      await distributePackageIncome({
-        fromUserId: receiver._id,
-        investmentId: investment._id,
-        amount: investAmount,
-        session,
-      });
-
-      await session.commitTransaction();
-      session.endSession();
-
-      return res.status(201).json({
-        success: true,
-        message: `Investment of $${investAmount} successful for ID ${receiver.username}`,
-        tx: finalTxResponse,
-        amount: investAmount,
-        toUsername: receiver.username,
-        investment,
-      });
-    } catch (err) {
-      if (session.inTransaction()) {
-        await session.abortTransaction();
-      }
-      session.endSession();
-      throw err;
-    }
-  },
-);
+  return res.status(201).json({
+    success: true,
+    message: `Investment of $${investAmount} successful for ID ${receiver.username}`,
+    tx: finalTxResponse,
+    amount: investAmount,
+    toUsername: receiver.username,
+    investment,
+  });
+});
 
 //     const txHash = generateTxHash();
 // export const makeInvestmentByPackageWallet = asyncHandler(async (req, res) => {
@@ -1287,114 +1080,24 @@ export const makeInvestmentByPackageWallettoUser = asyncHandler(
 // });
 export const makeInvestmentByPackageWallet = asyncHandler(async (req, res) => {
   assertMinInvestment(req.body.amount);
-  const session = await mongoose.startSession();
-  session.startTransaction();
-
   const { amount, type = "packageWallet" } = req.body;
-  const userId = req.user._id;
-
-  if (!amount) throw new CustomError("Amount is required", 400);
-
-  if (type !== "packageWallet") {
-    throw new CustomError(
-      "Invalid type. Only packageWallet allowed here.",
-      400,
-    );
-  }
+  if (type !== "packageWallet")
+    throw new CustomError("Invalid type. Only packageWallet allowed here.", 400);
 
   const finalTxResponse = generateTxHash();
-  const user = await UserModel.findById(userId).session(session);
-  if (!user) throw new CustomError("User not found", 404);
-
-  if (user.packageWallet < amount) {
-    throw new CustomError("Insufficient package wallet balance", 400);
-  }
-
-  const investment = await Investment.create(
-    [
-      {
-        userId,
-        investmentAmount: amount,
-        txResponse: finalTxResponse,
-        investmentDate: new Date(),
-        status: "active",
-        type: "packageWallet",
-      },
-    ],
-    { session },
-  );
-
-  user.investments.push(investment[0]._id);
-  user.packageWallet -= Number(amount);
-  user.totalInvestment += Number(amount);
-  user.isVerified = true;
-  user.status = true;
-  user.activeItself = true;
-  await user.save({ session });
-
-  // ------------------------------------------
-  // UPDATE TEAM (UPLINE)
-  // ------------------------------------------
-  let child = user;
-  let uplineId = user.sponserId;
-
-  while (uplineId) {
-    const upline = await UserModel.findById(uplineId).session(session);
-    if (!upline) break;
-
-    const position = (child.position || "").toLowerCase();
-    const now = new Date();
-    const currentMonth = now.getMonth();
-    const currentYear = now.getFullYear();
-
-    // 🟡 Auto monthly reset if month changed
-    if (
-      upline.business.lastUpdatedMonth !== currentMonth ||
-      upline.business.lastUpdatedYear !== currentYear
-    ) {
-      upline.business.monthlyLeft = 0;
-      upline.business.monthlyRight = 0;
-      upline.business.lastUpdatedMonth = currentMonth;
-      upline.business.lastUpdatedYear = currentYear;
-    }
-    if (position === "left") {
-      upline.business.leftBusiness =
-        Number(upline.business.leftBusiness || 0) + Number(amount);
-
-      upline.business.monthlyLeft =
-        Number(upline.business.monthlyLeft || 0) + Number(amount);
-    } else if (position === "right") {
-      upline.business.rightBusiness =
-        Number(upline.business.rightBusiness || 0) + Number(amount);
-
-      upline.business.monthlyRight =
-        Number(upline.business.monthlyRight || 0) + Number(amount);
-    }
-
-    upline.business.totalBusiness =
-      Number(upline.business.totalBusiness || 0) + Number(amount);
-
-    await upline.save({ session });
-
-    child = upline;
-    uplineId = upline.sponserId;
-  }
-
-  await distributePackageIncome({
-    fromUserId: user._id,
-    investmentId: investment[0]._id,
-    amount,
-    session,
+  const investment = await activatePackage({
+    userId: req.user._id,
+    amount: Number(amount),
+    type: "packageWallet",
+    txResponse: finalTxResponse,
+    debit: { userId: req.user._id, field: "packageWallet" },
   });
-
-  await session.commitTransaction();
-  session.endSession();
 
   res.status(201).json({
     success: true,
     message: "Investment successful via Package Wallet",
     tx: finalTxResponse,
-    investment: investment[0],
+    investment,
   });
 });
 
@@ -1978,6 +1681,45 @@ export const sendOtpForWithdrwal = async (req, res) => {
   }
 };
 
+// GET /users/withdrawal-address
+export const getWithdrawalAddress = asyncHandler(async (req, res) => {
+  const user = await UserModel.findById(req.user._id, "withdrawalAddress withdrawalAddressUpdatedAt").lean();
+  if (!user) throw new CustomError("User not found", 404);
+  res.status(200).json({
+    success: true,
+    data: {
+      address: user.withdrawalAddress,
+      network: "BEP20",
+      token: "USDT",
+      updatedAt: user.withdrawalAddressUpdatedAt,
+    },
+  });
+});
+
+// POST /users/withdrawal-address { address, loginPassword }
+// Every withdrawal is paid to this address.
+export const saveWithdrawalAddress = asyncHandler(async (req, res) => {
+  const { address, loginPassword } = req.body;
+  if (!address || !loginPassword)
+    throw new CustomError("All fields are required (address, password)", 400);
+  if (!isAddress(String(address).trim())) throw new CustomError("Invalid BEP-20 USDT address", 400);
+
+  const user = await UserModel.findById(req.user._id);
+  if (!user) throw new CustomError("User not found", 404);
+  if (!user.password || !(await bcrypt.compare(String(loginPassword), user.password)))
+    throw new CustomError("Invalid login password", 401);
+
+  user.withdrawalAddress = getAddress(String(address).trim());
+  user.withdrawalAddressUpdatedAt = new Date();
+  await user.save();
+
+  res.status(200).json({
+    success: true,
+    message: "Withdrawal address saved",
+    data: { address: user.withdrawalAddress, network: "BEP20", token: "USDT", updatedAt: user.withdrawalAddressUpdatedAt },
+  });
+});
+
 export const setWalletAddress = asyncHandler(async (req, res) => {
   const userId = req.user._id;
   const { walletAddress } = req.body;
@@ -2100,6 +1842,7 @@ export const getIncomeSummary = asyncHandler(async (req, res) => {
     { key: "levelIncome", model: LevelIncome, field: "$amount" },
     { key: "referralBonus", model: ReferalBonus, field: "$amount" },
     { key: "teamReward", model: RankReward, field: "$rewardAmount" },
+    { key: "salary", model: SalaryPayout, field: "$amount" },
   ];
 
   const results = await Promise.all(
@@ -3204,10 +2947,19 @@ export const getPackageWalletHistory = asyncHandler(async (req, res) => {
 export const sendOtpForWithdrawal = asyncHandler(async (req, res) => {
   const userId = req.user._id;
 
-  if (!isWithdrawalDay()) throw new CustomError(WITHDRAWAL_DAYS_MESSAGE, 400);
-
   const user = await UserModel.findById(userId);
   if (!user) throw new CustomError("User not found", 404);
+
+  // ?purpose=address: OTP for saving the withdrawal address (any day).
+  // Otherwise ?wallet=main|income checks that wallet; without it, any open wallet.
+  const purpose = req.query?.purpose ?? req.body?.purpose;
+  if (purpose !== "address") {
+    const asked = req.query?.wallet ?? req.body?.wallet;
+    const wallets = asked === undefined ? Object.values(PLAN.WALLETS) : [PLAN.walletByName(asked)];
+    if (!wallets[0]) throw new CustomError('Invalid wallet. Use "main" or "income".', 400);
+    const states = wallets.map((w) => withdrawalStatus(w, user));
+    if (!states.some((s) => s.open)) throw new CustomError(states[0].message, 400);
+  }
 
   const otp = Math.floor(1000 + Math.random() * 9000).toString();
 
@@ -3224,25 +2976,26 @@ export const sendOtpForWithdrawal = asyncHandler(async (req, res) => {
   });
 });
 
+// body: { amount, from: "main" (ROI Wallet, default) | "income" }
 export const swapMainToPackage = asyncHandler(async (req, res) => {
   const userId = req.user._id;
-  const amount = req.body.amount;
+  const amount = Number(req.body.amount);
   if (!userId) throw new CustomError("User not found", 404);
+  if (!Number.isFinite(amount) || amount <= 0) throw new CustomError("Invalid amount", 400);
 
-  const user = await UserModel.findById(userId);
-  if (!user) throw new CustomError("User not found", 404);
+  const w = req.body.from === undefined ? PLAN.WALLETS.main : PLAN.walletByName(req.body.from);
+  if (!w) throw new CustomError('Invalid wallet. Use "main" or "income".', 400);
 
-  if (user.mainWallet < Number(amount)) {
-    throw new CustomError("Insufficient balance in main wallet", 400);
-  }
-
-  user.mainWallet -= Number(amount);
-  user.packageWallet += Number(amount);
-  await user.save();
+  const updated = await UserModel.findOneAndUpdate(
+    { _id: userId, [w.field]: { $gte: amount } },
+    { $inc: { [w.field]: -amount, packageWallet: amount } },
+    { new: true },
+  );
+  if (!updated) throw new CustomError(`Insufficient balance in ${w.label}`, 400);
 
   return res.status(200).json({
     success: true,
-    message: "Main wallet swapped to package wallet",
+    message: `${w.label} swapped to package wallet`,
   });
 });
 
@@ -3851,7 +3604,7 @@ export const P2PTransfer = asyncHandler(async (req, res) => {
       throw new CustomError("Invalid amount", 400);
     }
 
-    if (!["mainWallet", "packageWallet"].includes(type)) {
+    if (!["mainWallet", "incomeWallet", "packageWallet"].includes(type)) {
       throw new CustomError("Invalid wallet type", 400);
     }
 
@@ -3879,12 +3632,13 @@ export const P2PTransfer = asyncHandler(async (req, res) => {
     }
 
     // ================= WALLET LOGIC =================
-    if (type === "mainWallet") {
-      if ((sender.mainWallet || 0) < amount) {
-        throw new CustomError("Insufficient balance in main wallet", 400);
+    if (type === "mainWallet" || type === "incomeWallet") {
+      const label = type === "mainWallet" ? "ROI wallet" : "income wallet";
+      if ((sender[type] || 0) < amount) {
+        throw new CustomError(`Insufficient balance in ${label}`, 400);
       }
 
-      sender.mainWallet -= amount;
+      sender[type] -= amount;
       receiver.packageWallet = (receiver.packageWallet || 0) + amount;
     }
 
@@ -4018,6 +3772,7 @@ export const getActivationDate = asyncHandler(async (req, res) => {
 
 import nodemailer from "nodemailer";
 import RankReward from "../models/rankreward.model.js";
+import { SalaryPayout } from "../models/salary.model.js";
 
 // ── Email Transporter ──
 const transporter = nodemailer.createTransport({

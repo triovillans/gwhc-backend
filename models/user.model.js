@@ -70,6 +70,10 @@ const userSchema = new mongoose.Schema(
     otpExpiresAt: { type: Date, default: null },
     isEmailVerified: { type: Boolean, default: false },
     walletAddress: { type: String, unique: true, sparse: true },
+    // BEP-20 USDT address every withdrawal is paid to (set by the member with
+    // password + OTP, or by admin). Separate from walletAddress (login / 2FA).
+    withdrawalAddress: { type: String, default: null },
+    withdrawalAddressUpdatedAt: { type: Date, default: null },
     isVerified: { type: Boolean, default: false },
     role: { type: String, enum: ["user", "admin"], default: "user" },
     status: { type: Boolean, default: false },
@@ -91,6 +95,7 @@ const userSchema = new mongoose.Schema(
 
     rank: { type: String, default: "None" },
     rewardIncome: { type: Number, default: 0 },
+    salaryIncome: { type: Number, default: 0 }, // monthly salary (40:60 matching)
     // ------------------ NETWORK & POSITION ------------------
     left: {
       type: mongoose.Schema.Types.ObjectId,
@@ -144,11 +149,12 @@ const userSchema = new mongoose.Schema(
     dailyRoi: { type: Number, default: 0 },
     totalRoi: { type: Number, default: 0 },
     levelIncome: { type: Number, default: 0 },
+    roiLevelIncome: { type: Number, default: 0 }, // ROI on ROI (10 levels)
     directReferalAmount: { type: Number, default: 0 },
     totalEarnings: { type: Number, default: 0 },
     currentEarnings: { type: Number, default: 0 },
     totalPayouts: { type: Number, default: 0 },
-    // Income counted towards the 3× cap (cap = 3 × totalInvestment)
+    // Income counted towards the 2× cap (cap = 2 × totalInvestment)
     capEarned: { type: Number, default: 0 },
 
     // ------------------ WITHDRAWALS ------------------
@@ -179,19 +185,28 @@ const userSchema = new mongoose.Schema(
     // 💠 DIRECT & NETWORK
     totalDirects: { type: Number, default: 0 },
     activeDirects: { type: Number, default: 0 },
+    // ROI Wallet: daily ROI only, withdrawal once a month
     mainWallet: {
       type: Number,
       default: 0,
     },
+    // Income Wallet: every other income, withdrawal once a week (Sat / Sun)
+    incomeWallet: { type: Number, default: 0 },
+    lastRoiWithdrawalDate: { type: Date, default: null },
+    lastIncomeWithdrawalDate: { type: Date, default: null },
     currentMonthclubIncome: { type: Number, default: 0 },
     packageWallet: {
       type: Number,
       default: 0,
     },
+    // Salary rank (Silver ... Royal Diamond), the highest ever reached
     currentRank: {
       type: String,
       default: "None",
     },
+    rankLevel: { type: Number, default: 0 }, // 1 = Silver ... 7 = Royal Diamond
+    // Latest team business reward (tour / cash milestone)
+    currentAward: { type: String, default: "None" },
 
     rankAchievedDate: { type: Date, default: null },
     aiService: {

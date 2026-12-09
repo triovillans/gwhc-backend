@@ -21,6 +21,13 @@ const withdrawalSchema = new mongoose.Schema(
       default: "BEP20",
     },
 
+    // 🔹 Wallet paid from: "main" = ROI Wallet, "income" = Income Wallet
+    wallet: {
+      type: String,
+      enum: ["main", "income"],
+      default: "main",
+    },
+
     // 🔹 Requested Amount (Before deduction)
     amount: {
       type: Number,
@@ -50,6 +57,10 @@ const withdrawalSchema = new mongoose.Schema(
       type: String,
       default: null,
     },
+
+    // 🔹 Payment slip uploaded by admin (served from /uploads/slips)
+    slipUrl: { type: String, default: null },
+    slipUploadedAt: { type: Date, default: null },
 
     // 🔹 Withdrawal Status
     status: {

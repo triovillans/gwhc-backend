@@ -2,9 +2,11 @@ import mongoose from "mongoose";
 import UserModel from "../models/user.model.js";
 import Investment from "../models/investment.model.js";
 
-const sumInvestments = async (userIds) => {
+// asOf: only packages bought before that time (volume at a past date)
+const sumInvestments = async (userIds, asOf = null) => {
   const match = { status: { $ne: "cancelled" } };
   if (userIds) match.userId = { $in: userIds };
+  if (asOf) match.createdAt = { $lt: asOf };
   const rows = await Investment.aggregate([
     { $match: match },
     { $group: { _id: "$userId", total: { $sum: "$investmentAmount" } } },
@@ -90,18 +92,19 @@ const buildNetwork = (users, selfBiz) => {
   return { byId, stats, legsOf, selfBiz };
 };
 
-// Whole network — used by the daily ROI and rank crons.
-export const loadNetwork = async () => {
+// Whole network — used by the daily ROI, reward and salary crons.
+// asOf: business as it was at that time.
+export const loadNetwork = async ({ asOf = null } = {}) => {
   const [users, selfBiz] = await Promise.all([
     UserModel.find({}, "_id sponserId isVerified rank").lean(),
-    sumInvestments(),
+    sumInvestments(null, asOf),
   ]);
   return buildNetwork(users, selfBiz);
 };
 
 // One user's downline in a single $graphLookup (depth 0 = directs), for API
 // requests: stats, legs and the flat team list.
-export const loadUserTeam = async (userId) => {
+export const loadUserTeam = async (userId, { asOf = null } = {}) => {
   const [root] = await UserModel.aggregate([
     { $match: { _id: new mongoose.Types.ObjectId(String(userId)) } },
     {
@@ -132,7 +135,7 @@ export const loadUserTeam = async (userId) => {
   if (!root) return null;
 
   const users = [{ ...root, sponserId: null, team: undefined }, ...root.team];
-  const selfBiz = await sumInvestments(root.team.map((u) => u._id));
+  const selfBiz = await sumInvestments(root.team.map((u) => u._id), asOf);
   const network = buildNetwork(users, selfBiz);
   return { network, root, team: root.team, stats: network.stats(root._id) };
 };

@@ -35,6 +35,9 @@ const roiSchema = new mongoose.Schema(
 );
 
 roiSchema.index({ userId: 1 });
+// Daily ROI run: today's records (skip paid packages, ROI level income)
+roiSchema.index({ createdAt: 1, investmentId: 1 });
+roiSchema.index({ userId: 1, createdAt: -1 });
 
 const RoiModel = mongoose.model("RoiModel", roiSchema);
 export default RoiModel;

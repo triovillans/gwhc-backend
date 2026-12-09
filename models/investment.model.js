@@ -40,6 +40,7 @@ const investmentSchema = new mongoose.Schema(
 );
 
 investmentSchema.index({ userId: 1, status: 1 });
+investmentSchema.index({ status: 1 }); // daily ROI: all active packages
 investmentSchema.index({ investmentAmount: -1 });
 investmentSchema.index({ investmentDate: -1 });
 

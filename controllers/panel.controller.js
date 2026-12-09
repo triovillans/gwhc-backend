@@ -8,6 +8,7 @@ import RoiModel from "../models/roi.model.js";
 import LevelIncome from "../models/LevelIncome.model.js";
 import ReferralBonus from "../models/referalbonus.model.js";
 import RankReward from "../models/rankreward.model.js";
+import { SalaryCycle, SalaryPayout } from "../models/salary.model.js";
 import Withdrawal from "../models/withdrwal.model.js";
 import UsdtDeposit from "../models/usdtDeposit.model.js";
 import PackageWallet from "../models/packageWallet.model.js";
@@ -16,9 +17,13 @@ import { asyncHandler } from "../utils/asyncHandler.js";
 import { CustomError } from "../utils/customError.js";
 import * as PLAN from "../utils/planConfig.js";
 import { loadNetwork, loadUserTeam } from "../utils/network.js";
-import { isWithdrawalDay, WITHDRAWAL_DAYS_MESSAGE } from "../utils/withdrawalDays.js";
+import { withdrawalStatus } from "../utils/withdrawalDays.js";
 import { isRoiDay } from "../utils/distributeDailyROI.js";
 import { istDayRange } from "../utils/istDate.js";
+import { addMonths, monthKey, monthStart, monthsBetween } from "../utils/salary.js";
+
+// Rank name of a salary tier title (SALARY_10K → Silver)
+const rankOf = (title) => PLAN.SALARY_TIERS.find((t) => t.title === title)?.rank ?? null;
 
 const IST = 5.5 * 60 * 60 * 1000;
 const HOUR = 60 * 60 * 1000;
@@ -40,12 +45,9 @@ export const nextRewardCheckAt = (now = new Date()) => {
   const t = now.getTime() + IST;
   return new Date(Math.floor(t / HOUR) * HOUR + HOUR - IST);
 };
-// Withdrawals: Saturday / Sunday IST
-const nextWithdrawalDay = (now = new Date()) => {
-  let at = istDayRange(now).start.getTime();
-  while (!isWithdrawalDay(new Date(at + HOUR))) at += DAY;
-  return new Date(at);
-};
+// Salary: for the previous month, on the 1st at 00:30 IST
+export const nextSalaryAt = (now = new Date()) =>
+  new Date(monthStart(addMonths(monthKey(now), 1)).getTime() + 30 * 60 * 1000);
 
 // ---------- unified ledger ----------
 const SOURCES = {
@@ -78,10 +80,10 @@ const SOURCES = {
   },
   level: {
     model: LevelIncome,
-    fields: "userId fromUserId amount level percent createdAt",
+    fields: "userId fromUserId type amount level percent createdAt",
     from: "fromUserId",
     map: (d, from) => ({
-      type: "Level Income",
+      type: d.type === "roi" ? "ROI Level Income" : "Level Income",
       amount: d.amount,
       status: "credited",
       ref: `Level ${d.level} · ${d.percent}%${from ? ` · ${from}` : ""}`,
@@ -97,14 +99,30 @@ const SOURCES = {
       ref: `${d.rewardName} · $${PLAN.round(d.requiredTotalBusiness)} milestone`,
     }),
   },
+  salary: {
+    model: SalaryPayout,
+    fields: "userId title month monthNo salary amount monthVolume requiredVolume status createdAt",
+    map: (d) => ({
+      type: "Salary",
+      amount: d.amount || 0,
+      status: d.status,
+      ref:
+        d.status === "missed"
+          ? `${d.month} · month ${d.monthNo}/${PLAN.SALARY_MONTHS} · business $${PLAN.round(d.monthVolume)} < $${PLAN.round(d.requiredVolume)} needed`
+          : `${d.month} · month ${d.monthNo}/${PLAN.SALARY_MONTHS} · $${d.salary}/month`,
+    }),
+  },
   withdrawal: {
     model: Withdrawal,
-    fields: "userId amount feeAmount netAmountSent status transactionHash createdAt",
+    fields: "userId wallet amount feeAmount netAmountSent status transactionHash slipUrl userWalletAddress createdAt",
     map: (d) => ({
       type: "Withdrawal",
       amount: -d.amount,
       status: d.status,
-      ref: `Net ${PLAN.round(d.netAmountSent)} · fee ${PLAN.round(d.feeAmount)}`,
+      wallet: d.wallet || "main",
+      ref: `${(PLAN.WALLETS[d.wallet] || PLAN.WALLETS.main).label} · Net ${PLAN.round(d.netAmountSent)} · fee ${PLAN.round(d.feeAmount)}`,
+      address: d.userWalletAddress,
+      slipUrl: d.slipUrl || null,
       txHash: d.transactionHash,
     }),
   },
@@ -184,15 +202,80 @@ const parseLimit = (q, max = 1000) => Math.min(max, Math.max(1, Number(q) || 300
 // MEMBER
 // =====================================================================
 
+// Salary section of the dashboard: current salary, this month's 30% progress,
+// what counts towards the next target, and the latest months.
+const salaryState = async ({ userId, me, volume, cycles, payouts, now }) => {
+  const month = monthKey(now);
+  const latest = cycles.at(-1) ?? null;
+  const active = latest?.status === "active" ? latest : null;
+  const baseline = active ? active.baseline : (latest?.endVolume ?? 0);
+  const counted = PLAN.round(Math.max(0, volume - baseline));
+
+  // Salary running this month (a new one starts the month after qualifying)
+  const running = active && active.startMonth <= month && month <= active.endMonth ? active : null;
+  let thisMonth = null;
+  if (running) {
+    const start = await loadUserTeam(userId, { asOf: monthStart(month) });
+    const startVolume = PLAN.matchingVolume(start?.stats.power ?? 0, start?.stats.weak ?? 0);
+    const added = PLAN.round(Math.max(0, volume - startVolume));
+    thisMonth = {
+      month,
+      monthNo: monthsBetween(running.startMonth, month) + 1,
+      volume: added,
+      required: running.maintainVolume,
+      remaining: PLAN.round(Math.max(0, running.maintainVolume - added)),
+      maintained: added >= running.maintainVolume,
+    };
+  }
+
+  const target = active?.target ?? 0;
+  const tiers = PLAN.SALARY_TIERS.map((t) => {
+    let state;
+    if (active?.title === t.title) state = running ? "running" : "starts_next_month";
+    else if (t.business <= target) state = "passed";
+    else if (counted >= t.business) state = me.isVerified ? "qualified" : "needs_package";
+    else state = "locked";
+    return { ...t, maintainVolume: PLAN.salaryMaintainVolume(t.business), state };
+  });
+
+  return {
+    months: PLAN.SALARY_MONTHS,
+    maintainPercent: PLAN.SALARY_MAINTAIN_PERCENT,
+    total: me.salaryIncome || 0,
+    // Matching volume that counts for a new / higher target (since baseline)
+    baseline,
+    counted,
+    nextTarget: PLAN.SALARY_TIERS.find((t) => t.business > Math.max(target, counted)) ?? null,
+    current: active && {
+      title: active.title,
+      rank: rankOf(active.title),
+      target: active.target,
+      salary: active.salary,
+      year: active.year,
+      startMonth: active.startMonth,
+      endMonth: active.endMonth,
+      monthsPaid: active.monthsPaid,
+      monthsMissed: active.monthsMissed,
+      monthsLeft: monthsBetween(active.startMonth > month ? active.startMonth : month, active.endMonth) + 1,
+      totalPaid: active.totalPaid,
+    },
+    lastEnded: !active && latest ? { title: latest.title, endMonth: latest.endMonth, year: latest.year } : null,
+    thisMonth,
+    tiers,
+    payouts,
+    nextRunAt: nextSalaryAt(now),
+  };
+};
+
 // GET /users/dashboard: everything the member pages show, in one request
 export const getDashboard = asyncHandler(async (req, res) => {
   const userId = req.user._id;
   const now = new Date();
 
-  const [me, team, rewardRows, investments, roiDays] = await Promise.all([
+  const [me, team, rewardRows, investments, roiDays, salaryCycles, salaryPayouts] = await Promise.all([
     UserModel.findById(
       userId,
-      "name username email referralCode walletAddress sponserId mainWallet packageWallet totalInvestment capEarned totalRoi dailyRoi directReferalAmount levelIncome rewardIncome totalEarnings totalPayouts isVerified withdrawalBlock lastWithdrawalDate currentRank createdAt",
+      "name username email referralCode walletAddress withdrawalAddress sponserId mainWallet incomeWallet packageWallet lastRoiWithdrawalDate lastIncomeWithdrawalDate totalInvestment capEarned totalRoi dailyRoi directReferalAmount levelIncome roiLevelIncome rewardIncome salaryIncome totalEarnings totalPayouts isVerified withdrawalBlock lastWithdrawalDate currentRank rankLevel rankAchievedDate currentAward createdAt",
     ).lean(),
     loadUserTeam(userId),
     RankReward.find(
@@ -211,6 +294,11 @@ export const getDashboard = asyncHandler(async (req, res) => {
       { $sort: { _id: -1 } },
       { $limit: 5 },
     ]),
+    SalaryCycle.find({ userId }).sort({ createdAt: 1, _id: 1 }).lean(),
+    SalaryPayout.find({ userId }, "title month monthNo salary amount monthVolume requiredVolume status")
+      .sort({ month: -1 })
+      .limit(24)
+      .lean(),
   ]);
   if (!me) throw new CustomError("User not found", 404);
 
@@ -267,8 +355,13 @@ export const getDashboard = asyncHandler(async (req, res) => {
     };
   });
 
-  const withdrawOpen = isWithdrawalDay(now);
-  const doneToday = Boolean(me.lastWithdrawalDate && me.lastWithdrawalDate >= istDayRange(now).start);
+  const salary = await salaryState({ userId, me, volume, cycles: salaryCycles, payouts: salaryPayouts, now });
+
+  // Withdrawal window of each wallet (ROI Wallet monthly, Income Wallet weekly)
+  const walletState = (w) => {
+    const st = withdrawalStatus(w, me, now);
+    return { ...st, field: w.field, balance: me[w.field] || 0 };
+  };
 
   res.status(200).json({
     success: true,
@@ -288,7 +381,9 @@ export const getDashboard = asyncHandler(async (req, res) => {
         roi: me.totalRoi || 0,
         direct: me.directReferalAmount || 0,
         level: me.levelIncome || 0,
+        roiLevel: me.roiLevelIncome || 0,
         reward: me.rewardIncome || 0,
+        salary: me.salaryIncome || 0,
         total: me.totalEarnings || 0,
       },
       cap: {
@@ -299,7 +394,7 @@ export const getDashboard = asyncHandler(async (req, res) => {
         capped,
       },
       team: { ...stats, totalDirects: legs.length, levelsOpen: open },
-      levels: PLAN.LEVEL_INCOME_PERCENTS.map((percent, i) => ({
+      levels: PLAN.ROI_LEVEL_INCOME_PERCENTS.map((percent, i) => ({
         level: i + 1,
         percent,
         directsNeeded: Math.ceil((i + 1) / PLAN.LEVELS_PER_DIRECT),
@@ -315,22 +410,33 @@ export const getDashboard = asyncHandler(async (req, res) => {
         legs,
       },
       rewards,
+      salary,
       roiDays: roiDays.reverse().map((d) => ({ date: d._id, value: PLAN.round(d.total) })),
       schedule: {
         nextRoiAt: activePkgs.length && !capped ? nextRoiAt(now) : null,
         nextRewardCheckAt: nextCheck,
+        nextSalaryAt: nextSalaryAt(now),
         roiTime: "12:10 AM IST, Monday–Friday",
         rewardTime: "every hour (at :00 IST)",
       },
+      wallets: {
+        main: { label: PLAN.WALLETS.main.label, balance: me.mainWallet || 0, gets: ["roi"] },
+        income: {
+          label: PLAN.WALLETS.income.label,
+          balance: me.incomeWallet || 0,
+          gets: ["direct", "level", "roiLevel", "reward", "salary"],
+        },
+        package: { label: "Package Wallet", balance: me.packageWallet || 0 },
+      },
       withdrawal: {
-        open: withdrawOpen,
-        message: WITHDRAWAL_DAYS_MESSAGE,
-        nextOpenAt: withdrawOpen ? null : nextWithdrawalDay(now),
+        address: me.withdrawalAddress || null, // BEP-20 USDT, every withdrawal is paid here
+        network: "BEP20",
         min: PLAN.MIN_WITHDRAWAL,
         feePercent: PLAN.WITHDRAWAL_FEE_PERCENT,
         capped,
         blocked: Boolean(me.withdrawalBlock),
-        doneToday,
+        main: walletState(PLAN.WALLETS.main),
+        income: walletState(PLAN.WALLETS.income),
       },
     },
   });
@@ -433,6 +539,7 @@ export const adminOverview = asyncHandler(async (req, res) => {
     direct,
     level,
     reward,
+    salary,
     withdrawn,
     pending,
     runs,
@@ -450,6 +557,7 @@ export const adminOverview = asyncHandler(async (req, res) => {
     totalOf(ReferralBonus, "amount"),
     totalOf(LevelIncome, "amount"),
     totalOf(RankReward, "rewardAmount"),
+    totalOf(SalaryPayout, "amount", { status: "credited" }),
     totalOf(Withdrawal, "amount", { status: { $ne: "rejected" } }),
     totalOf(Withdrawal, "amount", { status: { $in: ["pending", "processing"] } }),
     roiRuns(5),
@@ -468,7 +576,8 @@ export const adminOverview = asyncHandler(async (req, res) => {
         direct,
         level,
         reward,
-        total: PLAN.round(roi.total + direct.total + level.total + reward.total),
+        salary,
+        total: PLAN.round(roi.total + direct.total + level.total + reward.total + salary.total),
       },
       withdrawals: { ...withdrawn, fees: fees.total, pending },
       roiRuns: runs.reverse(),
@@ -491,7 +600,7 @@ export const adminMembers = asyncHandler(async (req, res) => {
   const [users, directs] = await Promise.all([
     UserModel.find(
       {},
-      "name username email mobile sponserId totalInvestment capEarned mainWallet packageWallet totalEarnings isVerified loginBlocked withdrawalBlock createdAt",
+      "name username email mobile sponserId totalInvestment capEarned mainWallet incomeWallet packageWallet withdrawalAddress totalEarnings isVerified loginBlocked withdrawalBlock createdAt",
     )
       .sort({ createdAt: -1 })
       .limit(parseLimit(req.query.limit, 20000))
@@ -526,8 +635,10 @@ export const adminMembers = asyncHandler(async (req, res) => {
       joined: u.createdAt,
       invested: u.totalInvestment || 0,
       earned: u.totalEarnings || 0,
-      wallet: u.mainWallet || 0,
+      wallet: u.mainWallet || 0, // ROI Wallet
+      incomeWallet: u.incomeWallet || 0,
       packageWallet: u.packageWallet || 0,
+      withdrawalAddress: u.withdrawalAddress || null,
       capPct,
       directs: d?.directs || 0,
       activeDirects: d?.active || 0,
@@ -554,7 +665,7 @@ export const adminLedger = asyncHandler(async (req, res) => {
 export const adminWithdrawals = asyncHandler(async (req, res) => {
   const rows = await Withdrawal.find(
     {},
-    "userId amount feeAmount netAmountSent userWalletAddress status transactionHash createdAt processedAt",
+    "userId wallet amount feeAmount netAmountSent userWalletAddress status transactionHash slipUrl createdAt processedAt",
   )
     .sort({ createdAt: -1 })
     .limit(parseLimit(req.query.limit, 5000))
@@ -577,6 +688,8 @@ export const adminWithdrawals = asyncHandler(async (req, res) => {
       net: r.netAmountSent,
       status: r.status,
       txHash: r.transactionHash,
+      from: (PLAN.WALLETS[r.wallet] || PLAN.WALLETS.main).label,
+      slipUrl: r.slipUrl || null,
     })),
   });
 });
@@ -595,8 +708,13 @@ export const adminRoiRuns = asyncHandler(async (req, res) => {
 export const adminLevelSummary = asyncHandler(async (req, res) => {
   const [levels, direct, allOpen] = await Promise.all([
     LevelIncome.aggregate([
-      { $group: { _id: "$level", total: { $sum: "$amount" }, count: { $sum: 1 } } },
-      { $sort: { _id: 1 } },
+      {
+        $group: {
+          _id: { roi: { $eq: ["$type", "roi"] }, level: "$level" },
+          total: { $sum: "$amount" },
+          count: { $sum: 1 },
+        },
+      },
     ]),
     totalOf(ReferralBonus, "amount"),
     UserModel.aggregate([
@@ -606,24 +724,29 @@ export const adminLevelSummary = asyncHandler(async (req, res) => {
       { $count: "n" },
     ]),
   ]);
-  const byLevel = new Map(levels.map((l) => [l._id, l]));
+  // Level income is paid on ROI only. Old package level income records (from
+  // before it was removed) are reported apart as a single total.
+  const byLevel = new Map(levels.filter((l) => l._id.roi).map((l) => [l._id.level, l]));
+  const roiLevels = PLAN.ROI_LEVEL_INCOME_PERCENTS.map((percent, i) => ({
+    level: i + 1,
+    percent,
+    directsNeeded: Math.ceil((i + 1) / PLAN.LEVELS_PER_DIRECT),
+    total: PLAN.round(byLevel.get(i + 1)?.total || 0),
+    count: byLevel.get(i + 1)?.count || 0,
+  }));
+  const sum = (rows) => PLAN.round(rows.reduce((s, l) => s + l.total, 0));
   res.status(200).json({
     success: true,
     data: {
-      levels: PLAN.LEVEL_INCOME_PERCENTS.map((percent, i) => ({
-        level: i + 1,
-        percent,
-        directsNeeded: Math.ceil((i + 1) / PLAN.LEVELS_PER_DIRECT),
-        total: PLAN.round(byLevel.get(i + 1)?.total || 0),
-        count: byLevel.get(i + 1)?.count || 0,
-      })),
+      levels: roiLevels,
       direct,
-      levelTotal: PLAN.round(levels.reduce((s, l) => s + l.total, 0)),
+      levelTotal: sum(roiLevels),
+      oldPackageLevelTotal: sum(levels.filter((l) => !l._id.roi)),
       allLevelsOpen: allOpen[0]?.n || 0,
     },
   });
 });
-const LEVEL_ALL_DIRECTS = Math.ceil(PLAN.LEVEL_INCOME_PERCENTS.length / PLAN.LEVELS_PER_DIRECT);
+const LEVEL_ALL_DIRECTS = Math.ceil(PLAN.ROI_LEVEL_INCOME_PERCENTS.length / PLAN.LEVELS_PER_DIRECT);
 
 // GET /admin/panel/matching: members by 40:60 matching volume
 export const adminMatching = asyncHandler(async (req, res) => {
@@ -687,6 +810,71 @@ export const adminRewards = asyncHandler(async (req, res) => {
         };
       }),
       nextCheckAt: nextRewardCheckAt(),
+    },
+  });
+});
+
+// GET /admin/panel/salary: salary members (current cycle) and month payouts
+export const adminSalary = asyncHandler(async (req, res) => {
+  const limit = parseLimit(req.query.limit, 5000);
+  const [cycles, payouts, totals] = await Promise.all([
+    SalaryCycle.find({}).sort({ createdAt: -1 }).limit(limit).lean(),
+    SalaryPayout.find({}).sort({ month: -1, createdAt: -1 }).limit(limit).lean(),
+    SalaryPayout.aggregate([
+      { $group: { _id: "$month", paid: { $sum: "$amount" }, credited: { $sum: { $cond: [{ $eq: ["$status", "credited"] }, 1, 0] } }, missed: { $sum: { $cond: [{ $eq: ["$status", "missed"] }, 1, 0] } } } },
+      { $sort: { _id: -1 } },
+      { $limit: 24 },
+    ]),
+  ]);
+  const ids = new Set([...cycles, ...payouts].map((r) => String(r.userId)));
+  const names = new Map(
+    (await UserModel.find({ _id: { $in: [...ids] } }, "username name mobile").lean()).map((u) => [String(u._id), u]),
+  );
+  const who = (id) => {
+    const u = names.get(String(id));
+    return { member: u?.name || "-", username: u?.username || "-", mobile: u?.mobile || "-" };
+  };
+  res.status(200).json({
+    success: true,
+    data: {
+      tiers: PLAN.SALARY_TIERS.map((t) => ({
+        ...t,
+        maintainVolume: PLAN.salaryMaintainVolume(t.business),
+        active: cycles.filter((c) => c.status === "active" && c.title === t.title).length,
+      })),
+      months: PLAN.SALARY_MONTHS,
+      maintainPercent: PLAN.SALARY_MAINTAIN_PERCENT,
+      cycles: cycles.map((c) => ({
+        id: String(c._id),
+        ...who(c.userId),
+        title: c.title,
+        rank: rankOf(c.title),
+        target: c.target,
+        salary: c.salary,
+        year: c.year,
+        status: c.status,
+        qualifiedMonth: c.qualifiedMonth,
+        startMonth: c.startMonth,
+        endMonth: c.endMonth,
+        monthsPaid: c.monthsPaid,
+        monthsMissed: c.monthsMissed,
+        totalPaid: c.totalPaid,
+      })),
+      payouts: payouts.map((p) => ({
+        id: String(p._id),
+        ...who(p.userId),
+        title: p.title,
+        rank: rankOf(p.title),
+        month: p.month,
+        monthNo: p.monthNo,
+        salary: p.salary,
+        amount: p.amount,
+        monthVolume: p.monthVolume,
+        requiredVolume: p.requiredVolume,
+        status: p.status,
+      })),
+      monthly: totals.map((t) => ({ month: t._id, paid: PLAN.round(t.paid), credited: t.credited, missed: t.missed })),
+      nextRunAt: nextSalaryAt(),
     },
   });
 });
