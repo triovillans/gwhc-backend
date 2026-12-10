@@ -6,18 +6,13 @@ import expressSession from "express-session";
 import path, { join } from "path";
 import { fileURLToPath } from "url";
 import { dirname } from "path";
-
-// Local imports
 import connectToDB from "./DB/DB.js";
 import UserRouter from "./routes/user.router.js";
 import AdminRouter from "./routes/admin.routes.js";
 import { errorMiddleware } from "./middlewares/errorMiddleware.js";
-
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
-
 dotenv.config();
-
 const app = express();
 app.use("/uploads", express.static(join(__dirname, "uploads")));
 
