@@ -8,12 +8,18 @@ import { MIN_DEPOSIT } from "./planConfig.js";
 
 // USDT (BEP20) deposit check on BSC. The amount always comes from the chain,
 // never from the client.
-// BSC_NETWORK=testnet switches chain, RPC and explorer; USDT_CONTRACT overrides the token.
-const TESTNET = process.env.BSC_NETWORK === "testnet";
+// One key switches everything: BSC_NETWORK=testnet → BSC testnet chain, RPC,
+// explorer and testnet USDT. The frontend reads this from /plan-config and follows.
+// Optional overrides: USDT_CONTRACT (token), BSC_RPC_URL (RPC).
+const TESTNET = String(process.env.BSC_NETWORK || "").trim().toLowerCase() === "testnet";
 export const BSC = TESTNET
   ? { chainId: 97, rpc: "https://data-seed-prebsc-1-s1.bnbchain.org:8545", explorer: "https://testnet.bscscan.com", testnet: true }
   : { chainId: 56, rpc: "https://bsc-dataseed.binance.org", explorer: "https://bscscan.com", testnet: false };
-export const USDT_BSC = process.env.USDT_CONTRACT || "0x55d398326f99059fF775485246999027B3197955";
+// Mainnet: Binance-Peg BSC-USD. Testnet: "USDT Token" test token. Both use 18 decimals.
+const DEFAULT_USDT = TESTNET ? "0xEb372Ab6dd0957C70517E1d02388235422a7E86B" : "0x55d398326f99059fF775485246999027B3197955";
+export const USDT_BSC = process.env.USDT_CONTRACT || DEFAULT_USDT;
+export const USDT_DECIMALS = 18;
+console.log(`[bsc] ${TESTNET ? "TESTNET (chain 97)" : "MAINNET (chain 56)"} · USDT ${USDT_BSC}`);
 export const DEPOSIT_CONFIRMATIONS = 3;
 
 const TRANSFER_TOPIC = ethers.id("Transfer(address,address,uint256)");
@@ -67,7 +73,7 @@ export const verifyUsdtDeposit = async (txHash, provider = getProvider()) => {
 
   if (value === 0n) throw new CustomError("No USDT transfer to the deposit address in this transaction", 400);
 
-  return { amount: Number(ethers.formatUnits(value, 18)), from, to: depositAddress };
+  return { amount: Number(ethers.formatUnits(value, USDT_DECIMALS)), from, to: depositAddress };
 };
 
 // QR deposit: verify the payment and credit it to the user's Package Wallet.
